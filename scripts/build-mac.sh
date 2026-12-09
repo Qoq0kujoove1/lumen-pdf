@@ -24,6 +24,11 @@ npm ci
 # APPLE_CERTIFICATE (p12 в base64), APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY, APPLE_ID, APPLE_PASSWORD
 # (пароль приложения), APPLE_TEAM_ID — Tauri подпишет и отправит на проверку в Apple сам. Без них — подпись ad-hoc,
 # и скачанную браузером программу macOS не откроет без разрешения (поэтому есть scripts/install-mac.sh).
+# Несуществующий секрет GitHub приходит пустой переменной, а Tauri пробует импортировать и пустой сертификат —
+# пустые убираем совсем
+for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+  [ -n "${!v:-}" ] || unset "${v}"
+done
 sign=()
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   printf '{"bundle":{"macOS":{"signingIdentity":"%s"}}}' "${APPLE_SIGNING_IDENTITY}" > /tmp/lumen-sign.json
