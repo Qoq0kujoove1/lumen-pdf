@@ -102,7 +102,7 @@ npm ci
 powershell -ExecutionPolicy Bypass -File scripts\build-setup.ps1
 ```
 
-Результат — `dist-setup\Lumen PDF Setup <версия>.exe` (свой установщик, без прав администратора) и `Lumen PDF <версия>.msi` (для групповых политик). Подпись кода сертификатом компании — `docs/signing.md`.
+Результат — `dist-setup\Lumen PDF Setup <версия>.exe` (свой установщик, без прав администратора) и `Lumen PDF <версия>.msi` (для групповых политик). Подпись кода сертификатом компании — `docs/wiki.md` (раздел «Для IT» → «Подпись кода»).
 
 **macOS** (13.3 и новее, Apple Silicon и Intel). Нужны Xcode Command Line Tools:
 
