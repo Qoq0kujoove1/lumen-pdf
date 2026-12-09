@@ -1,0 +1,105 @@
+# Релиз: установщики для Windows и macOS, собранные на машинах GitHub из этого кода, и их отпечатки SHA-256.
+# Запускается меткой версии: git tag v0.3.0 && git push origin v0.3.0. Вручную (Run workflow) — только сборка
+# без релиза, файлы — в Artifacts.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - name: Установщик и MSI
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-setup.ps1
+      - uses: actions/upload-artifact@v5
+        with:
+          name: windows
+          path: dist-setup/Lumen PDF*
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: bash scripts/build-mac.sh
+        env:
+          # подпись Apple и нотаризация — только если в настройках репозитория заданы эти секреты
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      - uses: actions/upload-artifact@v5
+        with:
+          name: macos
+          path: dist-mac/*.dmg
+
+  release:
+    needs: [windows, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: out
+          merge-multiple: true
+      - name: Имена без пробелов и отпечатки
+        working-directory: out
+        # GitHub всё равно заменил бы пробелы в именах файлов релиза точками — называем сами, как в списке отпечатков
+        run: |
+          for f in Lumen\ PDF*; do mv "$f" "${f// /-}"; done
+          sha256sum Lumen-* | awk '{ print toupper($1) "  " $2 }' | tee SHA256SUMS.txt
+      - name: Релиз
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "## Скачать"
+            echo
+            echo "| Система | Файл |"
+            echo "|---|---|"
+            echo "| Windows 10 и 11 | \`$(cd out && ls Lumen-PDF-Setup-*.exe)\` — установщик, права администратора не нужны |"
+            echo "| Windows (для IT, групповые политики) | \`$(cd out && ls *.msi)\` |"
+            echo "| macOS 13.3+, Apple Silicon и Intel | \`$(cd out && ls *.dmg)\` |"
+            echo
+            echo "При первом запуске Windows может показать «Система Windows защитила ваш компьютер» → «Подробнее» → «Выполнить в любом случае»: у сборки нет подписи кода."
+            echo
+            echo "**Mac:** проще всего поставить одной командой в «Терминале» — так программа открывается сразу, без окна «Не удаётся открыть программу»:"
+            echo
+            echo '```bash'
+            echo "curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-mac.sh | bash"
+            echo '```'
+            echo
+            echo "Если скачали \`.dmg\` браузером и macOS пишет «Не удаётся открыть программу»: один раз попробуйте открыть, затем «Системные настройки» → «Конфиденциальность и безопасность» → внизу «Всё равно открыть» → пароль Mac."
+            echo
+            echo "## SHA-256"
+            echo
+            echo '```'
+            cat out/SHA256SUMS.txt
+            echo '```'
+            echo
+            echo "Проверить: Windows — \`Get-FileHash <файл>\` в PowerShell, macOS — \`shasum -a 256 <файл>\` в Терминале."
+          } > notes.md
+          gh release create "$TAG" out/Lumen-* out/SHA256SUMS.txt --title "Lumen PDF ${TAG#v}" --notes-file notes.md

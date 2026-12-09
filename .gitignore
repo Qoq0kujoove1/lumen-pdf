@@ -1,0 +1,25 @@
+node_modules/
+dist/
+public/pdfjs/
+public/ocr/
+src-tauri/target/
+*.log
+tests/shots/
+tests/fixtures/heavy.pdf
+dist-setup/
+/*.exe
+tests/fixtures/big.pdf
+
+/*.msi
+# прежние версии установщиков (exe и msi) — только на диске
+versions/
+# подпись кода: отпечаток сертификата сборщика и резервная копия ключа — не в git
+scripts/signing.txt
+dist-signing/
+dist-mac/
+# ключ приёма отчётов и настоящий конфиг приёмника — не в git
+scripts/report-key.txt
+scripts/report-url.txt
+# прежнее название программы — для переноса данных при обновлении, только во внутренней сборке
+scripts/legacy.env
+server/report-config.php

@@ -1,0 +1,31 @@
+# Сборка Lumen PDF для macOS на машине GitHub (если своего Mac нет). Запуск вручную:
+# GitHub → Actions → «macOS» → Run workflow. Готовый .dmg — в «Artifacts» внизу страницы запуска.
+name: macOS
+on:
+  workflow_dispatch:
+
+jobs:
+  dmg:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: bash scripts/build-mac.sh
+        env:
+          # подпись Apple и нотаризация — только если в настройках репозитория заданы эти секреты
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      - uses: actions/upload-artifact@v5
+        with:
+          name: lumen-pdf-macos
+          path: dist-mac/

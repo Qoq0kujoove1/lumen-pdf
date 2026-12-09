@@ -1,0 +1,34 @@
+{
+  "name": "lumen-pdf",
+  "version": "0.3.0",
+  "description": "Lumen PDF — просмотр и редактирование PDF для сотрудников",
+  "scripts": {
+    "assets": "node scripts/copy-assets.mjs",
+    "dev": "npm run assets && vite",
+    "build": "npm run assets && tsc && vite build",
+    "preview": "vite preview --port 5181",
+    "test": "node tests/e2e.mjs",
+    "fixtures": "node tests/make-fixtures.mjs"
+  },
+  "author": "Alexey Komaritsky",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@pdf-lib/fontkit": "1.1.1",
+    "@tauri-apps/api": "2.13.0",
+    "@tesseract.js-data/eng": "1.0.0",
+    "@tesseract.js-data/kaz": "1.0.0",
+    "@tesseract.js-data/rus": "1.0.0",
+    "pdf-lib": "1.17.1",
+    "pdfjs-dist": "6.5.438",
+    "tesseract.js": "7.0.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0",
+    "playwright": "1.49.1",
+    "puppeteer-core": "25.19.0",
+    "typescript": "7.0.2",
+    "vite": "8.4.0"
+  },
+  "private": true
+}

@@ -1,0 +1,59 @@
+# Проверка .dmg из релиза на настоящем Mac: ставим как пользователь (с пометкой «скачано из интернета»),
+# смотрим подпись, решение Gatekeeper и запускается ли программа. Запуск вручную, тег релиза — параметром.
+name: macOS check
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Тег релиза
+        default: v0.2.0
+
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Скачать и поставить
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sw_vers; uname -m
+          gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p '*.dmg'
+          ls -la
+          hdiutil attach -nobrowse -mountpoint /tmp/dmg ./*.dmg
+          ls -la /tmp/dmg
+          cp -R "/tmp/dmg/Lumen PDF.app" /Applications/
+          hdiutil detach /tmp/dmg
+          # как у скачанного браузером файла
+          xattr -w com.apple.quarantine "0083;$(printf %x $(date +%s));Safari;" "/Applications/Lumen PDF.app"
+      - name: Info.plist и архитектуры
+        run: |
+          plutil -p "/Applications/Lumen PDF.app/Contents/Info.plist"
+          lipo -info "/Applications/Lumen PDF.app/Contents/MacOS/Lumen PDF"
+          ls -laR "/Applications/Lumen PDF.app/Contents" | head -60
+      - name: Подпись
+        run: |
+          codesign -dvvv "/Applications/Lumen PDF.app" 2>&1 || true
+          codesign --verify --deep --strict --verbose=4 "/Applications/Lumen PDF.app" 2>&1 || true
+          spctl --assess --type execute -vvv "/Applications/Lumen PDF.app" 2>&1 || true
+      - name: Запуск без пометки «из интернета»
+        run: |
+          cp -R "/Applications/Lumen PDF.app" "/tmp/Lumen PDF.app"
+          xattr -cr "/tmp/Lumen PDF.app"
+          "/tmp/Lumen PDF.app/Contents/MacOS/Lumen PDF" > /tmp/run.log 2>&1 &
+          pid=$!
+          sleep 15
+          if kill -0 $pid 2>/dev/null; then echo "РАБОТАЕТ через 15 с"; kill $pid; else echo "ЗАВЕРШИЛАСЬ"; wait $pid; echo "код $?"; fi
+          cat /tmp/run.log
+          ls ~/Library/Logs/DiagnosticReports/ 2>/dev/null | grep -i lumen && cat ~/Library/Logs/DiagnosticReports/*Lumen* | head -80 || true
+      - name: Установка одной командой (scripts/install-mac.sh) и запуск двойным щелчком
+        run: |
+          sudo rm -rf "/Applications/Lumen PDF.app"
+          # программа ставится и открывается через open; если бы её заблокировал Gatekeeper, open повис бы на окне
+          curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/scripts/install-mac.sh" -o /tmp/install-mac.sh
+          # подробно и не дольше 5 минут: если команда повиснет на системном окне — увидим, на какой
+          perl -e 'alarm 300; exec @ARGV' bash -x /tmp/install-mac.sh > /tmp/install.log 2>&1 || echo "скрипт: код $?"
+          for i in $(seq 1 15); do pgrep -f "Lumen PDF.app/Contents/MacOS/Lumen PDF" >/dev/null && break; sleep 2; done
+          cat /tmp/install.log
+          xattr -l "/Applications/Lumen PDF.app" || true
+          if pgrep -fl "Lumen PDF.app/Contents/MacOS/Lumen PDF"; then echo "ПРОГРАММА ОТКРЫЛАСЬ"; else echo "НЕ ОТКРЫЛАСЬ"; exit 1; fi

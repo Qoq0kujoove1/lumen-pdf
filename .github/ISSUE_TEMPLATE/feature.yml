@@ -1,0 +1,16 @@
+name: Предложение
+description: Новая функция или улучшение
+labels: [предложение]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: Что нужно сделать
+      description: Какую задачу вы решаете и что сейчас мешает. Например, «каждый день выгружаю таблицы из счетов в Excel вручную».
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Как это могло бы работать
+      description: Если есть идея — опишите. Можно приложить снимок экрана или пример документа (без личных данных).

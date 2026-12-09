@@ -1,0 +1,34 @@
+name: Ошибка
+description: Что-то работает не так
+labels: [ошибка]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: Что случилось
+      description: Что делали, что ожидали, что получилось вместо этого.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Версия программы
+      description: Шестерёнка → внизу меню, например «Lumen PDF 0.2.0».
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Система
+      options:
+        - Windows 11
+        - Windows 10
+        - macOS
+        - Браузер (веб-версия)
+    validations:
+      required: true
+  - type: textarea
+    id: file
+    attributes:
+      label: Файл
+      description: Если ошибка на конкретном PDF — приложите его, только если в нём нет личных и служебных данных. Иначе опишите, что это за документ (скан, форма, договор из Word…).

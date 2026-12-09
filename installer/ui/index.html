@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Установка Lumen PDF</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <aside class="brand">
+    <div class="logo"><img src="brand/lumen.svg" alt=""></div>
+    <h1>Lumen<br>PDF</h1>
+    <small class="ver" id="ver"></small>
+    <div class="sheets"><div class="sheet s1"><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="sheet s2"><i></i><i></i><i></i><i></i><i></i><b></b></div></div>
+  </aside>
+
+  <main>
+    <header class="titlebar" data-tauri-drag-region>
+      <span data-tauri-drag-region id="caption">Установка</span>
+      <button class="wbtn" id="min" title="Свернуть"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
+      <button class="wbtn close" id="close" title="Закрыть"><svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button>
+    </header>
+
+    <!-- Установка -->
+    <section class="screen" id="welcome" hidden>
+      <h2 id="wTitle">Установка Lumen PDF</h2>
+      <p class="lead" id="wLead">Без прав администратора.</p>
+      <div class="where"><span>Папка</span><code id="dir"></code></div>
+      <label class="opt"><input type="checkbox" id="optAssoc" checked><i></i><span><b>Открывать PDF в Lumen PDF</b></span></label>
+      <label class="opt"><input type="checkbox" id="optDesktop" checked><i></i><span><b>Ярлык на рабочем столе</b></span></label>
+      <div class="warn" id="running" hidden>Lumen PDF сейчас открыта — сохраните документы и закройте её перед установкой.</div>
+      <footer><button class="btn ghost" data-close>Отмена</button><button class="btn primary" id="go">Установить</button></footer>
+    </section>
+
+    <!-- Ход установки или удаления -->
+    <section class="screen" id="progress" hidden>
+      <h2 id="pTitle">Устанавливаю…</h2>
+      <p class="lead" id="pText">Минутку</p>
+      <div class="bar"><i id="pBar"></i></div>
+    </section>
+
+    <!-- Готово -->
+    <section class="screen" id="done" hidden>
+      <div class="ok"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
+      <h2>Lumen PDF установлена</h2>
+      <p class="lead">Ярлык — в меню «Пуск».</p>
+      <button class="btn ghost wide" id="defaults">Открывать PDF по умолчанию…</button>
+      <label class="opt"><input type="checkbox" id="optLaunch" checked><i></i><span><b>Запустить Lumen PDF</b></span></label>
+      <footer><button class="btn primary" id="finish">Готово</button></footer>
+    </section>
+
+    <!-- Удаление -->
+    <section class="screen" id="remove" hidden>
+      <h2>Удаление Lumen PDF</h2>
+      <p class="lead">PDF-документы не затрагиваются.</p>
+      <label class="opt"><input type="checkbox" id="optData"><i></i><span><b>Удалить настройки и подпись</b></span></label>
+      <div class="warn" id="running2" hidden>Lumen PDF сейчас открыта — закройте её перед удалением.</div>
+      <footer><button class="btn ghost" data-close>Отмена</button><button class="btn danger" id="goRemove">Удалить</button></footer>
+    </section>
+
+    <section class="screen" id="removed" hidden>
+      <div class="ok"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
+      <h2>Lumen PDF удалена</h2>
+      <p class="lead" id="removedText"></p>
+      <footer><button class="btn primary" data-close>Закрыть</button></footer>
+    </section>
+
+    <section class="screen" id="error" hidden>
+      <div class="bad"><svg viewBox="0 0 24 24"><path d="M12 7v6M12 17h.01"/></svg></div>
+      <h2>Не получилось</h2>
+      <p class="lead" id="errText"></p>
+      <footer><button class="btn ghost" data-close>Закрыть</button><button class="btn primary" id="retry">Попробовать ещё раз</button></footer>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- Всё грузится только с себя: никаких CDN и внешних запросов. JS внутри PDF не исполняется (см. main.ts). -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' blob: data: ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Lumen PDF</title>
+  <link rel="icon" href="./icon.png" type="image/png">
+</head>
+<body>
+  <div id="app">
+    <header class="bar">
+      <div class="brand">
+        <span class="logo"><img src="./brand/lumen.svg" alt="Lumen PDF"></span>
+        <div class="doc-name"><b id="docTitle">Lumen PDF</b><small id="docInfo"></small></div>
+      </div>
+
+      <nav class="tools glass needs-doc" id="tools" aria-label="Инструменты">
+        <span class="drop" id="toolDrop"></span>
+        <button data-tool="none" class="on" title="Выбор и копирование текста (V)">{{cursor}}<span>Текст</span></button>
+        <button data-tool="highlight" title="Выделить маркером (H)">{{highlight}}<span>Маркер</span></button>
+        <button data-tool="freetext" title="Надпись (T)">{{type}}<span>Надпись</span></button>
+        <button data-tool="ink" title="Рисовать (D)">{{pen}}<span>Рисунок</span></button>
+        <button data-tool="edittext" title="Изменить текст: щёлкните строку (E)">{{edittext}}<span>Изменить текст</span></button>
+        <button data-tool="comment" title="Комментарий с вашим именем и датой (C)">{{comment}}<span>Комментарий</span></button>
+        <span class="menu-wrap">
+          <button data-tool="stamp" id="insertBtn" title="Вставить картинку, подпись или штамп (I)">{{image}}<span>Вставить</span></button>
+          <div class="menu" id="insertMenu" hidden>
+            <button data-insert="image">{{image}}Картинка из файла…</button>
+            <button data-insert="sign">{{sign}}Подпись…</button>
+            <div id="stampItems"></div>
+          </div>
+        </span>
+        <button data-tool="redact" title="Замазать: текст под прямоугольником — чёрным или цветом фона — удаляется из файла (R)">{{redact}}<span>Замазать</span></button>
+      </nav>
+
+      <div class="actions">
+        <button class="icon" id="undo" title="Отменить (Ctrl+Z)" disabled>{{undo}}</button>
+        <button class="icon" id="redo" title="Повторить (Ctrl+Y)" disabled>{{redo}}</button>
+        <button class="icon needs-doc" id="ocrBtn" title="Распознать текст на сканах (OCR)">{{scan}}</button>
+        <button class="icon needs-doc" id="findBtn" title="Найти (Ctrl+F)">{{search}}</button>
+        <div class="menu-wrap">
+          <button class="icon" id="settingsBtn" title="Настройки (Ctrl+,)">{{gear}}</button>
+          <div class="menu set-menu" id="settingsMenu" hidden>
+            <button data-sec="look">{{palette}}Оформление</button>
+            <button data-sec="view">{{eye}}Просмотр</button>
+            <button data-sec="save" id="setSaveItem">{{save}}Сохранение</button>
+            <button data-sec="sign">{{sign}}Подпись и штампы</button>
+            <button data-sec="auth">{{shield}}Подлинность</button>
+            <button data-sec="bug">{{bug}}Ошибка в программе</button>
+            <hr><small class="menu-foot">Lumen PDF <span id="appVersion"></span></small>
+          </div>
+        </div>
+        <div class="menu-wrap">
+          <button class="btn ghost needs-doc" id="exportBtn">{{export}}<span>Файл</span></button>
+          <div class="menu" id="exportMenu" hidden>
+            <button data-export="saveas">Сохранить как…<kbd>Ctrl+Shift+S</kbd></button>
+            <button data-export="compress">Сжать файл…</button>
+            <button data-export="compare">Сравнить с другой версией…</button>
+            <button data-export="versions" id="versionsItem">Версии файла…</button>
+            <hr><small class="menu-title">Страницы и файлы</small>
+            <button data-export="split">Разделить на части…</button>
+            <button data-export="merge">Объединить с другими PDF…</button>
+            <button data-export="batch">Обработать несколько файлов…</button>
+            <hr>
+            <button data-export="export">Экспорт в другие форматы…<kbd>Ctrl+E</kbd></button>
+            <button data-export="print">Печать…<kbd>Ctrl+P</kbd></button>
+          </div>
+        </div>
+        <button class="btn primary needs-doc" id="saveBtn" title="Сохранить (Ctrl+S) · Сохранить как — Ctrl+Shift+S">{{save}}<span>Сохранить</span></button>
+      </div>
+    </header>
+
+    <div class="params glass" id="params" hidden>
+      <div class="param" data-for="highlight">
+        <span>Цвет</span><div class="swatches" data-param="highlight"></div>
+      </div>
+      <div class="param" data-for="freetext">
+        <span>Цвет</span><div class="swatches" data-param="freetext"></div>
+        <span>Размер</span><input type="range" min="8" max="72" value="14" id="ftSize"><output id="ftSizeOut">14</output>
+      </div>
+      <div class="param" data-for="ink">
+        <span>Цвет</span><div class="swatches" data-param="ink"></div>
+        <span>Толщина</span><input type="range" min="1" max="20" value="2" id="inkSize"><output id="inkSizeOut">2</output>
+      </div>
+      <div class="param" data-for="edittext">
+        <span>Щёлкните строку · <b>Enter</b> — сохранить · <b>Esc</b> — отмена</span>
+      </div>
+      <div class="param" data-for="comment">
+        <span>Щёлкните на странице · <b id="commentAuthor"></b></span>
+      </div>
+      <div class="param" data-for="redact">
+        <input id="redactQuery" type="search" placeholder="Найти: фамилия, номер…" title="Обведите мышью на странице или найдите текст — все совпадения отметятся" autocomplete="off" spellcheck="false">
+        <button class="btn small ghost" id="redactFind">Найти</button>
+        <span class="chips" id="redactPresets"></span>
+        <i class="sep"></i>
+        <span class="seg mini" id="redactFill" title="Чем закрыть отмеченное — текст под ним удаляется из файла в обоих случаях">
+          <button type="button" data-fill="black" class="on">Чёрным</button>
+          <button type="button" data-fill="bg">Цветом фона</button>
+        </span>
+        <i class="sep"></i>
+        <output id="redactCount">0</output>
+        <button class="btn small ghost" id="redactClear" disabled>Очистить</button>
+        <button class="btn small danger" id="redactApply" disabled>Применить</button>
+      </div>
+      <div class="param" data-for="stamp">
+        <span>Картинка из файла</span>
+        <button class="btn small" id="stampPick">Выбрать файл…</button>
+      </div>
+    </div>
+
+    <div class="findbar glass" id="findbar" hidden>
+      {{search}}
+      <input id="findInput" type="search" placeholder="Найти в документе" autocomplete="off" spellcheck="false">
+      <output id="findCount"></output>
+      <button class="icon small" id="findPrev" title="Предыдущее (Shift+Enter)">{{up}}</button>
+      <button class="icon small" id="findNext" title="Следующее (Enter)">{{down}}</button>
+      <button class="icon small" id="findClose" title="Закрыть (Esc)">{{close}}</button>
+    </div>
+
+    <div class="tabbar" id="tabbar" hidden>
+      <div class="tablist" id="tabList" role="tablist"></div>
+      <button class="icon small" id="tabNew" title="Открыть ещё файл (Ctrl+O)">{{plus}}</button>
+    </div>
+
+    <main class="body">
+      <aside class="side" id="side">
+        <div class="side-head">
+          <div class="seg side-tabs" id="sideTabs">
+            <button type="button" data-pane="pages" class="on">Страницы</button>
+            <button type="button" data-pane="notes">Пометки<span id="notesCount"></span></button>
+            <button type="button" data-pane="outline" id="outlineTab" hidden>Закладки</button>
+          </div>
+        </div>
+        <div class="pane" id="pagesPane">
+        <div class="side-tools">
+          <button class="icon small" id="pgRotL" title="Повернуть влево" disabled>{{rotl}}</button>
+          <button class="icon small" id="pgRotR" title="Повернуть вправо" disabled>{{rotr}}</button>
+          <button class="icon small" id="pgExtract" title="Сохранить выбранные страницы отдельным файлом" disabled>{{extract}}</button>
+          <button class="icon small danger" id="pgDelete" title="Удалить выбранные страницы (Del)" disabled>{{trash}}</button>
+          <button class="icon small" id="pgAdd" title="Добавить страницы из другого PDF или картинок" disabled>{{plus}}</button>
+          <span class="side-sel" id="selInfo"></span>
+        </div>
+        <div class="thumbs" id="thumbs"></div>
+        </div>
+        <div class="pane" id="outlinePane" hidden>
+          <div class="outline" id="outlineList"></div>
+        </div>
+        <div class="pane" id="notesPane" hidden>
+          <div class="notes" id="notesList"></div>
+        </div>
+      </aside>
+
+      <section class="stage">
+        <div id="viewerContainer" tabindex="0">
+          <div id="viewer" class="pdfViewer"></div>
+        </div>
+
+        <div class="empty" id="empty">
+          <div class="empty-card">
+            <span class="logo big"><img src="./brand/lumen.svg" alt="Lumen PDF"></span>
+            <h1>Откройте PDF</h1>
+            <div class="row">
+              <button class="btn primary" id="openBtn">{{open}}<span>Открыть PDF</span></button>
+              <button class="btn ghost" id="fromImages">{{image}}<span>PDF из картинок</span></button>
+              <button class="btn ghost" id="emptyBatch">{{plus}}<span>Несколько файлов</span></button>
+            </div>
+          </div>
+          <div class="recent" id="recent" hidden>
+            <header><b>Недавние файлы</b><button class="btn ghost small" id="recentClear">Очистить список</button></header>
+            <div class="recent-list" id="recentList"></div>
+          </div>
+        </div>
+
+        <div class="zoom glass" id="zoom" hidden>
+          <button class="icon small" id="pagePrev" title="Предыдущая страница">{{up}}</button>
+          <span class="pg"><input id="pageNum" inputmode="numeric" value="1"> из <b id="pageCount">0</b></span>
+          <button class="icon small" id="pageNext" title="Следующая страница">{{down}}</button>
+          <i></i>
+          <button class="icon small" id="zoomOut" title="Уменьшить (Ctrl −)">{{minus}}</button>
+          <button class="zv" id="zoomVal" title="Авто · целиком · по ширине">100%</button>
+          <button class="icon small" id="zoomIn" title="Увеличить (Ctrl +)">{{plus}}</button>
+        </div>
+
+        <div class="ocr-pill glass" id="ocrPill" hidden role="status">
+          {{scan}}
+          <span id="ocrPillText">Распознаю текст…</span>
+          <div class="bar-progress"><i></i></div>
+          <button class="icon small" id="ocrPillCancel" title="Отменить распознавание">{{close}}</button>
+        </div>
+
+        <div class="scan-banner glass" id="scanBanner" hidden>
+          {{scan}}
+          <span><b>Это скан.</b> Текст пока не выделяется и не ищется.</span>
+          <button class="btn primary small" id="scanOcr">Распознать текст</button>
+          <button class="icon small" id="scanClose" title="Скрыть">{{close}}</button>
+        </div>
+
+        <div class="scan-banner glass" id="draftBanner" hidden>
+          {{save}}
+          <span><b>Не сохранено с прошлого раза:</b> <span id="draftText"></span></span>
+          <button class="btn primary small" id="draftOpen">Открыть</button>
+          <button class="icon small" id="draftDrop" title="Удалить копии">{{trash}}</button>
+        </div>
+
+        <aside class="compare-panel" id="comparePanel" hidden>
+          <header>
+            <div><h2>Сравнение версий</h2><small id="cmpFiles"></small></div>
+            <button class="icon small" id="cmpClose" title="Закрыть сравнение">{{close}}</button>
+          </header>
+          <div class="cmp-sum" id="cmpSum"></div>
+          <div class="cmp-list" id="cmpList"></div>
+        </aside>
+
+        <form class="comment-pop glass" id="commentPop" hidden>
+          <textarea id="commentText" rows="3" placeholder="Текст комментария" required></textarea>
+          <div class="row"><small id="commentWho"></small><button type="button" class="btn ghost small" id="commentCancel">Отмена</button><button class="btn primary small">Добавить</button></div>
+        </form>
+
+        <div class="drop-hint" id="dropHint"><div>Отпустите, чтобы открыть</div></div>
+      </section>
+    </main>
+
+    <dialog class="sheet" id="signDlg">
+      <form method="dialog">
+        <header><h2>Подпись</h2><button class="icon small" value="cancel" title="Закрыть">{{close}}</button></header>
+        <div class="seg" id="signMode">
+          <button type="button" data-mode="draw" class="on">Нарисовать</button>
+          <button type="button" data-mode="image">Картинка подписи или печати</button>
+        </div>
+        <div class="sign-pad" id="signPadWrap">
+          <canvas id="signPad" width="900" height="300"></canvas>
+          <span class="sign-line">Распишитесь здесь</span>
+        </div>
+        <div class="sign-img" id="signImgWrap" hidden>
+          <label class="pick"><input type="file" id="signFile" accept="image/png,image/jpeg,image/webp" hidden>
+            <span>Выберите PNG или JPG. Белый фон станет прозрачным.</span></label>
+          <img id="signPreview" alt="">
+        </div>
+        <label class="check"><input type="checkbox" id="signRemember" checked> Запомнить подпись на этом компьютере</label>
+        <footer>
+          <button type="button" class="btn ghost" id="signClear">Очистить</button>
+          <button type="button" class="btn ghost" id="signSaved" hidden>Сохранённая подпись</button>
+          <button type="submit" class="btn primary" value="ok" id="signOk">Поставить</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog class="sheet settings" id="settingsDlg">
+      <form method="dialog">
+        <header><h2 id="setTitle">Настройки</h2><button class="icon small" value="close" title="Закрыть (Esc)">{{close}}</button></header>
+
+        <section data-sec="look">
+          <div class="field"><span>Тема</span>
+            <div class="seg" data-set="theme">
+              <button type="button" data-v="system">Как в системе</button>
+              <button type="button" data-v="light">Светлая</button>
+              <button type="button" data-v="dark">Тёмная</button>
+            </div>
+          </div>
+          <div class="field"><span>Цвет акцента</span><div class="accents" id="accents"></div></div>
+        </section>
+
+        <section data-sec="view">
+          <div class="field"><span>Масштаб при открытии</span>
+            <div class="seg" data-set="zoom">
+              <button type="button" data-v="auto">Авто</button>
+              <button type="button" data-v="page-width">По ширине</button>
+              <button type="button" data-v="page-fit">Целиком</button>
+            </div>
+          </div>
+          <div class="field"><span>Листание</span>
+            <div class="seg" data-set="scroll">
+              <button type="button" data-v="vertical">Лентой</button>
+              <button type="button" data-v="page">По странице</button>
+              <button type="button" data-v="spread">Разворот</button>
+            </div>
+          </div>
+          <label class="switch"><span><b>Панель страниц</b></span><input type="checkbox" data-set="thumbs"><i></i></label>
+          <label class="switch"><span><b>Тёмные страницы</b></span><input type="checkbox" data-set="nightPages"><i></i></label>
+          <label class="switch"><span><b>Экономичный режим</b><small>Для слабых компьютеров</small></span><input type="checkbox" data-set="eco"><i></i></label>
+        </section>
+
+        <section data-sec="save">
+          <label class="switch"><span><b>Сохранять автоматически</b><small>Через несколько секунд после правки</small></span><input type="checkbox" data-set="autosave"><i></i></label>
+          <div class="row-between"><span>Прежние версии файлов хранятся 14 дней</span><span class="row"><button type="button" class="btn ghost small" id="backupsOpen">Открыть папку</button><button type="button" class="btn ghost small" id="backupsClear">Очистить</button></span></div>
+        </section>
+
+        <section data-sec="sign">
+          <label class="field"><span>Ваше имя</span><input type="text" data-set="author" placeholder="Иванов И. И." autocomplete="off"></label>
+          <label class="field"><span>Название на круглой печати</span><input type="text" data-set="dept" placeholder="Бухгалтерия" autocomplete="off"></label>
+          <div class="row-between"><span id="signState">Сохранённой подписи нет</span><button type="button" class="btn ghost small" id="signForget" disabled>Удалить</button></div>
+        </section>
+
+        <section data-sec="auth">
+          <div class="verdict info" id="sealState" hidden></div>
+          <p class="note-text">Выберите файл и вставьте эталон SHA-256 из вики.</p>
+          <div class="field"><span>Отпечаток этой программы</span>
+            <div class="hash-row"><code id="selfHash">…</code><button type="button" class="icon small" id="selfHashCopy" title="Скопировать">{{copy}}</button></div>
+          </div>
+          <div class="field"><span>Проверить установщик или другой файл</span>
+            <button type="button" class="btn ghost small" id="checkFile">Выбрать файл…</button>
+            <div class="hash-row" id="fileHashRow" hidden><code id="fileHash"></code></div>
+          </div>
+          <label class="field"><span>Эталон из вики (64 знака)</span><input type="text" id="refHash" placeholder="Вставьте SHA-256" autocomplete="off" spellcheck="false"></label>
+          <div class="verdict" id="verdict" hidden></div>
+        </section>
+
+        <section data-sec="bug">
+          <label class="field"><span>Что случилось</span><textarea id="bugText" rows="3" placeholder="Что делали и что пошло не так"></textarea></label>
+          <button type="button" class="btn ghost small" id="bugSend">Сообщить об ошибке</button>
+          <div class="verdict" id="bugVerdict" hidden></div>
+          <small class="muted">Отчёт уйдёт в IT вместе с вашей учётной записью Windows, именем компьютера и последними ошибками программы. Нужен интернет.</small>
+        </section>
+      </form>
+    </dialog>
+
+    <dialog class="sheet print" id="printDlg">
+      <form method="dialog">
+        <header><h2>Печать</h2><button class="icon small" value="cancel" title="Закрыть (Esc)">{{close}}</button></header>
+        <div class="print-body">
+          <figure class="print-preview">
+            <div class="paper"><canvas id="printPreview"></canvas></div>
+            <figcaption>
+              <button type="button" class="icon small" id="printPrev" title="Предыдущая">{{up}}</button>
+              <span id="printAt"></span>
+              <button type="button" class="icon small" id="printNext" title="Следующая">{{down}}</button>
+            </figcaption>
+          </figure>
+          <div class="print-opts">
+            <label class="field" id="printerRow"><span>Принтер</span><select id="printer"></select></label>
+            <div class="field"><span>Страницы</span>
+              <div class="seg" id="printPages">
+                <button type="button" data-v="all">Все</button>
+                <button type="button" data-v="current">Текущая</button>
+                <button type="button" data-v="range">Выбрать</button>
+              </div>
+              <input type="text" id="printRange" placeholder="Например: 1-3, 5" autocomplete="off" spellcheck="false" hidden>
+            </div>
+            <div class="field"><span>Цвет</span>
+              <div class="seg" id="printColor">
+                <button type="button" data-v="color">Цветная</button>
+                <button type="button" data-v="gray">Чёрно-белая</button>
+              </div>
+            </div>
+            <div class="print-row" id="copiesRow"><b>Копии</b>
+              <div class="stepper"><button type="button" data-d="-1" title="Меньше">{{minus}}</button><output id="copies">1</output><button type="button" data-d="1" title="Больше">{{plus}}</button></div>
+            </div>
+            <label class="switch" id="duplexRow"><span><b>С двух сторон</b></span><input type="checkbox" id="printDuplex"><i></i></label>
+          </div>
+        </div>
+        <footer>
+          <small class="muted" id="printCount"></small>
+          <button class="btn ghost" value="cancel">Отмена</button>
+          <button class="btn primary" value="ok" id="printGo">Печать</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog class="sheet" id="compressDlg">
+      <form method="dialog">
+        <header><h2>Сжать файл</h2><button class="icon small" value="cancel" title="Закрыть">{{close}}</button></header>
+        <p>Текст и пометки не меняются.</p>
+        <div class="seg" id="compressLevel">
+          <button type="button" data-v="medium" class="on">Среднее</button>
+          <button type="button" data-v="strong">Сильное</button>
+        </div>
+        <small class="muted" id="compressHint"></small>
+        <footer>
+          <button class="btn ghost" value="cancel">Отмена</button>
+          <button class="btn primary" value="ok">Сжать</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog class="sheet" id="filesDlg">
+      <form method="dialog">
+        <header><h2>Несколько файлов</h2><button class="icon small" value="cancel" title="Закрыть">{{close}}</button></header>
+        <div class="seg" id="filesAction">
+          <button type="button" data-v="merge">Объединить</button>
+          <button type="button" data-v="ocr">Распознать</button>
+          <button type="button" data-v="compress">Сжать</button>
+          <button type="button" data-v="print">Напечатать</button>
+        </div>
+        <small class="muted" id="filesHint"></small>
+        <ol class="file-list" id="filesList"></ol>
+        <div class="row-between"><button type="button" class="btn ghost small" id="filesAdd">{{plus}}<span>Добавить файлы…</span></button><span id="filesCount"></span></div>
+        <footer>
+          <button class="btn ghost" value="cancel">Отмена</button>
+          <button class="btn primary" value="ok" id="filesGo">Объединить</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog class="sheet export" id="exportDlg">
+      <form method="dialog">
+        <header><h2>Экспорт</h2><button class="icon small" value="cancel" title="Закрыть">{{close}}</button></header>
+        <div class="formats" id="exportFormats"></div>
+        <small class="muted" id="exportHint"></small>
+        <div class="export-opts">
+          <div class="field"><span>Страницы</span>
+            <div class="seg" id="exportPages">
+              <button type="button" data-v="all">Все</button>
+              <button type="button" data-v="current">Текущая</button>
+              <button type="button" data-v="range">Выбрать</button>
+            </div>
+            <input type="text" id="exportRange" placeholder="Например: 1-3, 5" autocomplete="off" spellcheck="false" hidden>
+          </div>
+          <div class="field" id="exportDpiRow"><span>Качество картинок</span>
+            <div class="seg" id="exportDpi">
+              <button type="button" data-v="150">Обычное · 150 dpi</button>
+              <button type="button" data-v="300">Высокое · 300 dpi</button>
+            </div>
+          </div>
+        </div>
+        <footer>
+          <button class="btn ghost" value="cancel">Отмена</button>
+          <button class="btn primary" value="ok" id="exportGo">Экспортировать</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog class="sheet" id="splitDlg">
+      <form method="dialog">
+        <header><h2>Разделить на части</h2><button class="icon small" value="cancel" title="Закрыть">{{close}}</button></header>
+        <div class="seg" id="splitMode">
+          <button type="button" data-v="every" class="on">По N страниц</button>
+          <button type="button" data-v="chapters" id="splitChapters">По оглавлению</button>
+          <button type="button" data-v="single">По одной странице</button>
+        </div>
+        <label class="field" id="splitEvery"><span>Страниц в каждой части</span><input type="number" id="splitN" min="1" value="2"></label>
+        <small class="muted" id="splitHint"></small>
+        <footer>
+          <button class="btn ghost" value="cancel">Отмена</button>
+          <button class="btn primary" value="ok">Разделить</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog class="sheet" id="versionsDlg">
+      <form method="dialog">
+        <header><h2>Версии файла</h2><button class="icon small" value="cancel" title="Закрыть">{{close}}</button></header>
+        <p>Перед записью поверх файла программа откладывает его прежнее содержимое. Версии хранятся 14 дней.</p>
+        <ol class="file-list" id="versionsList"></ol>
+      </form>
+    </dialog>
+
+    <dialog class="sheet" id="pwdDlg">
+      <form method="dialog">
+        <header><h2>Документ защищён паролем</h2></header>
+        <p id="pwdMsg">Введите пароль, чтобы открыть файл.</p>
+        <input type="password" id="pwdInput" autocomplete="off">
+        <footer>
+          <button class="btn ghost" value="cancel">Отмена</button>
+          <button class="btn primary" value="ok">Открыть</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <!-- Фоновая самопроверка не прошла: окно не закрыть, файлы Rust больше не читает и не пишет -->
+    <dialog class="sheet lockout" id="lockDlg">
+      <form method="dialog">
+        <div class="lock-icon">{{shieldAlert}}</div>
+        <h2>Проверка подлинности не прошла</h2>
+        <p id="lockText">Файл программы изменён или повреждён после сборки. Чтобы документы не попали в подменённую программу, работа с файлами заблокирована.</p>
+        <ol class="lock-steps">
+          <li>Закройте программу.</li>
+          <li>Установите её заново из официального источника — того, откуда ставили в первый раз.</li>
+          <li>Если надпись появится снова — сообщите администратору и передайте ему сведения ниже.</li>
+        </ol>
+        <details class="lock-details">
+          <summary>Сведения для администратора</summary>
+          <pre id="lockInfo"></pre>
+        </details>
+        <footer>
+          <button type="button" class="btn ghost" id="lockCopy">Скопировать сведения</button>
+          <button type="button" class="btn primary" id="lockQuit">Закрыть программу</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <div class="busy" id="busy" hidden>
+      <div class="spinner"></div><span id="busyText">Минутку…</span>
+      <div class="bar-progress" id="busyBar" hidden><i></i></div>
+      <button class="btn ghost small" id="busyCancel" hidden>Отменить</button>
+    </div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <input type="file" id="fileInput" accept="application/pdf,.pdf" hidden>
+    <input type="file" id="addInput" accept="application/pdf,.pdf,image/png,image/jpeg" multiple hidden>
+    <input type="file" id="imgInput" accept="image/png,image/jpeg" multiple hidden>
+    <input type="file" id="checkInput" hidden>
+    <input type="file" id="compareInput" accept="application/pdf,.pdf" hidden>
+    <input type="file" id="multiInput" accept="application/pdf,.pdf,image/png,image/jpeg" multiple hidden>
+    <input type="file" id="stampInput" accept="image/png,image/jpeg,image/webp,image/svg+xml" hidden>
+  </div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

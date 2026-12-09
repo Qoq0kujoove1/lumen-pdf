@@ -1,0 +1,77 @@
+/* Те же токены и шрифты, что в программе (src/styles.css). Окно светлое: так выглядят все установщики Windows. */
+@font-face { font-family: Golos; src: url(fonts/golos.ttf); font-weight: 400 900; }
+@font-face { font-family: Serif; src: url(fonts/serif.ttf); font-weight: 200 900; }
+:root {
+  --ink: #1E2A3D; --ink-2: #505C70; --ink-3: #7A8496;
+  --paper: #EDF0F4; --card: #F9FAFB; --line: #DDE2EA;
+  --blue: #3550C8; --blue-soft: #E3E8FA; --now: #FFB938;
+  --bad: #B4443F; --bad-soft: #F6E3E1; --ok: #2B7A55; --ok-soft: #E2EFE7;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+}
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body {
+  display: grid; grid-template-columns: 250px 1fr; overflow: hidden; user-select: none;
+  font: 400 14px/1.45 Golos, "Segoe UI", sans-serif; color: var(--ink); background: var(--card);
+}
+button { font: inherit; cursor: pointer; }
+
+/* Фирменная панель */
+.brand { position: relative; overflow: hidden; padding: 30px 26px; color: #fff; background: radial-gradient(120% 70% at 15% 0%, #5677EA 0%, #3550C8 55%, #1A2468 100%); }
+.brand .logo { width: 72px; height: 72px; display: grid; place-items: center; }
+.brand .logo img { width: 100%; filter: drop-shadow(0 6px 14px rgb(0 0 0 / .25)); }
+.brand h1 { margin-top: 26px; font: 700 34px/1.02 Serif; letter-spacing: -.01em; }
+.brand p { margin-top: 14px; font-size: 13px; color: rgb(255 255 255 / .8); }
+.brand .ver { display: block; margin-top: 14px; font-size: 12px; color: rgb(255 255 255 / .55); }
+.sheets { position: absolute; left: 30px; bottom: -40px; width: 200px; height: 170px; }
+.sheet { position: absolute; width: 104px; height: 140px; border-radius: 8px; background: #F9FAFB; box-shadow: 0 12px 30px rgb(0 0 0 / .32); }
+.sheet i { display: block; height: 5px; margin: 0 14px 8px; border-radius: 3px; background: #C9CEDB; }
+.sheet i:first-child { margin-top: 20px; width: 40%; height: 8px; background: var(--blue); }
+.sheet b { position: absolute; right: 12px; bottom: 34px; width: 42px; height: 15px; border-radius: 3px; background: #111; }
+.s1 { left: 0; top: 18px; transform: rotate(-8deg); }
+.s2 { left: 70px; top: 0; transform: rotate(6deg); }
+
+/* Правая часть */
+main { position: relative; display: grid; grid-template-rows: 40px 1fr; min-width: 0; }
+.titlebar { display: flex; align-items: center; padding-left: 28px; color: var(--ink-3); font-size: 12px; }
+.titlebar span { flex: 1; }
+.wbtn { width: 46px; height: 40px; border: 0; background: none; display: grid; place-items: center; color: var(--ink-2); }
+.wbtn svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.2; }
+.wbtn:hover { background: var(--paper); }
+.wbtn.close:hover { background: #C42B1C; color: #fff; }
+
+.screen { display: flex; flex-direction: column; gap: 14px; padding: 8px 36px 26px; animation: in .35s var(--ease); min-height: 0; }
+@keyframes in { from { opacity: 0; transform: translateX(12px); } }
+h2 { font: 700 26px/1.15 Serif; letter-spacing: -.01em; }
+.lead { color: var(--ink-2); max-width: 420px; }
+.where { display: flex; align-items: baseline; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--paper); font-size: 12px; color: var(--ink-3); }
+.where code { font: 500 12px Golos, sans-serif; color: var(--ink-2); overflow-wrap: anywhere; user-select: text; }
+.opt { display: flex; gap: 12px; align-items: flex-start; cursor: pointer; }
+.opt input { position: absolute; opacity: 0; pointer-events: none; }
+.opt i { flex: none; width: 20px; height: 20px; margin-top: 1px; border-radius: 6px; border: 1.5px solid #B8BFCC; background: #fff; display: grid; place-items: center; transition: background-color .2s, border-color .2s; }
+.opt input:checked + i { background: var(--blue); border-color: var(--blue); }
+.opt input:checked + i::after { content: ""; width: 9px; height: 5px; border: 2px solid #fff; border-top: 0; border-right: 0; transform: translateY(-1px) rotate(-45deg); }
+.opt input:focus-visible + i { outline: 2px solid var(--blue); outline-offset: 2px; }
+.opt b { display: block; font-weight: 600; }
+.opt small { display: block; color: var(--ink-3); font-size: 12px; line-height: 1.4; }
+.warn { padding: 10px 12px; border-radius: 12px; background: var(--bad-soft); color: var(--bad); font-size: 13px; }
+footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: auto; }
+.btn { height: 40px; padding: 0 20px; border-radius: 12px; border: 1px solid transparent; font-weight: 600; transition: filter .2s, background-color .2s, transform .14s var(--ease); }
+.btn:active { transform: scale(.97); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn.primary { background: var(--blue); color: #fff; }
+.btn.primary:hover:not(:disabled) { filter: brightness(1.12); }
+.btn.danger { background: var(--bad); color: #fff; }
+.btn.ghost { background: #fff; border-color: var(--line); color: var(--ink); }
+.btn.ghost:hover { background: var(--blue-soft); }
+.btn.wide { align-self: flex-start; }
+
+.bar { height: 8px; border-radius: 4px; background: var(--paper); overflow: hidden; margin-top: 10px; }
+.bar i { display: block; height: 100%; width: 0; border-radius: 4px; background: var(--blue); transition: width .4s var(--ease); }
+.ok, .bad { width: 52px; height: 52px; border-radius: 16px; display: grid; place-items: center; }
+.ok { background: var(--ok-soft); color: var(--ok); }
+.bad { background: var(--bad-soft); color: var(--bad); }
+.ok svg, .bad svg { width: 28px; height: 28px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

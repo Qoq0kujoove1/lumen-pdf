@@ -1,0 +1,46 @@
+# Проверки при каждом изменении: типы, сборка веб-части, тесты Rust и сквозные тесты в Chrome
+# (29 шагов: открытие, копирование, пометки, OCR, экспорт в 12 форматов, колонки…).
+name: CI
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**.md"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - run: pip install pillow openpyxl
+      - name: Типы и сборка
+        run: npm run build
+      - name: Тесты Rust
+        working-directory: src-tauri
+        run: cargo test --lib
+      - name: Умная заливка
+        run: node tests/inpaint.test.ts
+      - name: Сквозные тесты в Chrome
+        shell: bash
+        env:
+          PYTHON: python
+        run: |
+          npm run dev > vite.log 2>&1 &
+          for i in $(seq 1 90); do curl -s -o /dev/null http://localhost:5180/ && break; sleep 2; done
+          node tests/e2e.mjs
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: shots
+          path: tests/shots/
