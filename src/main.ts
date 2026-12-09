@@ -14,7 +14,7 @@ import workerUrl from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
 import * as pages from "./pages";
 import * as fmt from "./formats";
 import { Thumbs } from "./thumbs";
-import { SIGN_KEY, setupSignature } from "./signature";
+import { SIGN_KEY, sealStoredSignature, setupSignature } from "./signature";
 import { pagesWithoutText } from "./scan";
 import { PRESETS, RedactLayer, applyRedactions, findBoxes, type Fill } from "./redact";
 import { STAMPS, stampFile } from "./stamps";
@@ -26,9 +26,9 @@ import { pageLines, type Line } from "./lines";
 import { historyBudget, lowMemory, maxCanvasPixels, printDpi } from "./perf";
 import { ACCENTS, applyLook, loadSettings, onSystemTheme, saveSettings, type Settings } from "./settings";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { appIntegrity, integrityStatus, reportError, systemFont, updateCheck, updateInstall, updateKind, type SealStatus, type UpdateInfo } from "./platform";
+import { appIntegrity, integrityStatus, purgeVersions, reportError, reportPreview, reportSave, systemFont, userName, updateCheck, updateInstall, updateKind, type SealStatus, type UpdateInfo } from "./platform";
 import { initPrint, parseRange } from "./printdlg";
-import { chapters, destPage, readOutline, type Dest, type OutlineItem } from "./outline";
+import { chapters, locate, toMarks, writeOutline, type Mark } from "./outline";
 import { columnOrder } from "./columns";
 import { hasOffscreen } from "./canvas";
 import { partNames, planChapters, planEvery, uniqueNames, type Range } from "./batch";
@@ -99,7 +99,22 @@ const thumbs = new Thumbs($("thumbs"), {
   go: (n) => { viewer.currentPageNumber = n; },
   select: (sel) => onSelect(sel),
   move: (order) => pageOp("Порядок страниц изменён", (b) => pages.reorder(b, order), order.indexOf(viewer.currentPageNumber - 1) + 1),
+  toTab: (sel, key) => copyPagesToTab(sel, key),
 });
+
+/** Миниатюры брошены на вкладку: копии страниц — в конец того документа (там отменяется Ctrl+Z), вкладка открывается. */
+async function copyPagesToTab(sel: number[], key: number) {
+  const target = tabs.find((t) => t.key === key);
+  if (!doc || !target || target === active) return;
+  busy("Копирую страницы…");
+  let part: Uint8Array;
+  try { part = await pages.extract(await currentBytes(), sel); } finally { busy(null); }
+  await activate(target);
+  if (active !== target || !doc) return;
+  const file = new File([part as BlobPart], "страницы.pdf", { type: "application/pdf" });
+  const n = doc.numPages;
+  await pageOp(`Добавлено страниц: ${sel.length}`, (b) => pages.insertFiles(b, [file], n - 1), n + 1);
+}
 
 let doc: PDFDocumentProxy | null = null;
 let fileName = "";
@@ -448,6 +463,14 @@ addEventListener("drop", (e) => {
   else openFiles(files);
 });
 
+// Замазанный документ записан на диск — прежние версии этого файла с незамазанным текстом удаляем из
+// «Резервных копий» (Rust purge_versions). Копия, которую Rust делает перед первой записью, — тоже среди них.
+const purgeAfterSave = new Set<number>();
+function afterFileSaved(id: number) {
+  if (!purgeAfterSave.delete(id)) return;
+  purgeVersions(id).then((n) => { if (n) toast(`Прежние версии файла с незамазанным текстом удалены: ${n}`); }).catch(console.error);
+}
+
 const anyDirty = () => dirty || tabs.some((t) => t !== active && t.dirty);
 const leaveMsg = "В открытых документах есть несохранённые изменения. Закрыть без сохранения?";
 if (desktop) getCurrentWindow().onCloseRequested(async (e) => {
@@ -458,6 +481,11 @@ if (desktop) getCurrentWindow().onCloseRequested(async (e) => {
 // в веб-версии черновики остаются: при следующем заходе предложим восстановить
 else addEventListener("beforeunload", (e) => { if (anyDirty()) e.preventDefault(); });
 initialFiles().then(openOpened).catch(console.error).finally(offerDrafts);
+if (desktop) {
+  sealStoredSignature();
+  // имя в штампах и комментариях по умолчанию — из учётной записи Windows (ФИО из домена); своё — в настройках
+  if (!settings.author) userName().then((n) => { if (n && !settings.author) change("author", n); });
+}
 
 /** Файлы из программы (с номерами): PDF — каждый своей вкладкой, картинки — одним новым PDF. */
 async function openOpened(list: { file: File; id?: number }[]) {
@@ -525,6 +553,7 @@ async function save(as = false) {
     if (r) {
       fileName = r.name;
       fileId = r.id;
+      if (r.id !== undefined) afterFileSaved(r.id);
       $("docTitle").textContent = $("docTitle").title = fileName;
       setDirty(false);
       autoSavedAt = "";
@@ -593,6 +622,7 @@ function autoSave(force = false): Promise<void> {
       if (!toFile) return void (await putDraft(tab.draft, name, raw));
       const { bytes } = await rewriteClean(raw);
       await saveFile(new Blob([bytes as BlobPart], { type: "application/pdf" }), name, id);
+      afterFileSaved(id!);
       dropDraft(tab.draft);
       autoFailShown = false;
       if (active === tab && rev === rev0) {
@@ -1066,37 +1096,67 @@ function showPane(name: string) {
 }
 
 // ---------- Оглавление (закладки PDF) ----------
-let outlineDests: Dest[] = [];
+let marks: Mark[] = []; // оглавление: страницы с 1, высота на странице; битые закладки (без страницы) не показываем
 async function renderOutline(d: PDFDocumentProxy) {
-  const items = await readOutline(d);
+  const m = await toMarks(d);
   if (doc !== d) return;
-  outlineDests = [];
-  const tree = (list: OutlineItem[]): string => `<ul>${list.map((it) => {
-    const i = outlineDests.push(it.dest) - 1; // до вложенных: они тоже добавляются в outlineDests
-    const kids = it.items?.length ? tree(it.items) : "";
-    return `<li${kids ? ' class="closed"' : ""}><div><button class="tw" tabindex="-1">${kids ? "▼" : ""}</button><a data-i="${i}" title="${esc(it.title)}">${esc(it.title || "Без названия")}</a></div>${kids}</li>`;
+  marks = m;
+  const tree = (list: Mark[], path: number[]): string => `<ul>${list.map((it, i) => {
+    const p = [...path, i].join(".");
+    const kids = it.items.length ? tree(it.items, [...path, i]) : "";
+    return `<li${kids ? ' class="closed"' : ""}><div><button class="tw" tabindex="-1">${kids ? "▼" : ""}</button><a data-path="${p}" title="${esc(it.title)}">${esc(it.title || "Без названия")}</a>`
+      + `<button class="ed" data-act="rename" title="Переименовать">✎</button><button class="ed" data-act="del" title="Удалить закладку">✕</button></div>${kids}</li>`;
   }).join("")}</ul>`;
-  $("outlineList").innerHTML = items.length ? tree(items) : "";
+  $("outlineList").innerHTML = m.length ? tree(m, []) : `<div class="empty-note">Закладок нет.<br>«Закладка» вверху добавит её на текущую страницу.</div>`;
   // верхний уровень раскрыт, если пунктов немного
-  if (items.length <= 12) for (const li of $$("#outlineList > ul > li")) li.classList.remove("closed");
-  $("outlineTab").hidden = !items.length;
-  if (!items.length && !$("outlinePane").hidden) showPane("pages");
+  if (m.length <= 12) for (const li of $$("#outlineList > ul > li")) li.classList.remove("closed");
+  $("outlineTab").hidden = false;
 }
-$("outlineList").addEventListener("click", (e) => {
+/** Правка оглавления — операцией над документом (Ctrl+Z отменяет). */
+const saveMarks = (label: string, next: Mark[]) => pageOp(label, (b) => writeOutline(b, next));
+$("markAdd").addEventListener("click", async () => {
+  if (!doc) return;
+  const page = viewer.currentPageNumber;
+  const title = prompt("Название закладки", `Страница ${page}`)?.trim();
+  if (!title) return;
+  // верх видимой части страницы — туда и поведёт закладка
+  const view = viewer.getPageView(page - 1);
+  const box = $("viewerContainer");
+  const y = Math.max(0, box.scrollTop - (view.div as HTMLElement).offsetTop);
+  const top = view.viewport.convertToPdfPoint(0, y)[1];
+  const next = structuredClone(marks);
+  const at = next.findIndex((x) => x.page > page);
+  next.splice(at < 0 ? next.length : at, 0, { title, page, top, items: [] });
+  await saveMarks("Закладка добавлена", next);
+  showPane("outline");
+});
+$("outlineList").addEventListener("click", async (e) => {
   const t = e.target as HTMLElement;
   if (t.closest(".tw")) return void t.closest("li")!.classList.toggle("closed");
-  const a = t.closest<HTMLElement>("a[data-i]");
-  if (!a) return;
+  const ed = t.closest<HTMLElement>(".ed");
+  if (ed) {
+    const path = ed.parentElement!.querySelector<HTMLElement>("a")!.dataset.path!.split(".").map(Number);
+    const next = structuredClone(marks);
+    const { list, i } = locate(next, path);
+    if (ed.dataset.act === "rename") {
+      const title = prompt("Новое название закладки", list[i].title)?.trim();
+      if (!title || title === list[i].title) return;
+      list[i].title = title;
+      return void (await saveMarks("Закладка переименована", next));
+    }
+    const kids = list[i].items.length;
+    if (kids && !confirm(`Удалить «${list[i].title}» вместе с вложенными закладками (${kids})?`)) return;
+    list.splice(i, 1);
+    return void (await saveMarks("Закладка удалена", next));
+  }
+  const a = t.closest<HTMLElement>("a[data-path]");
+  if (!a || !doc) return;
   for (const x of $$(".outline a.cur")) x.classList.remove("cur");
   a.classList.add("cur");
-  const dest = outlineDests[+a.dataset.i!];
-  if (dest && doc) goToDest(doc, dest);
+  const { list, i } = locate(marks, a.dataset.path!.split(".").map(Number));
+  const m = list[i];
+  viewer.scrollPageIntoView({ pageNumber: m.page, destArray: m.top == null ? undefined : ([null, { name: "XYZ" }, null, m.top, null] as never) });
 });
-async function goToDest(d: PDFDocumentProxy, dest: Dest) {
-  const arr = typeof dest === "string" ? await d.getDestination(dest).catch(() => null) : dest;
-  const page = await destPage(d, dest);
-  if (doc === d && page) viewer.scrollPageIntoView({ pageNumber: page, destArray: arr as never });
-}
 
 /** Новые пометки pdf.js живут в памяти до сохранения — «запекаем» их в документ, чтобы они попали в список. */
 async function bakeEditors() {
@@ -1195,6 +1255,7 @@ $("redactApply").addEventListener("click", async () => {
       await tmp.loadingTask.destroy();
     }
   });
+  if (desktop && fileId !== undefined) purgeAfterSave.add(fileId);
   setTool("none");
 });
 
@@ -1392,12 +1453,75 @@ menu.addEventListener("click", async (e) => {
   if (kind === "saveas") return save(true);
   if (kind === "compress") return openCompress();
   if (kind === "versions") return openVersions();
+  if (kind === "numbers") return openDecor("numbers");
+  if (kind === "watermark") return openDecor("mark");
   if (kind === "split") return openSplit();
   if (kind === "merge") return openFilesDlg("merge", true);
   if (kind === "batch") return openFilesDlg("ocr", true);
   if (kind === "compare") return startCompare();
   if (kind === "export") return openExport();
   if (kind === "print") return openPrint();
+});
+
+// ---------- Оформление страниц: нумерация, колонтитулы, водяной знак (decorate.ts) ----------
+const decorDlg = $<HTMLDialogElement>("decorDlg");
+const DECOR_KEY = "as-pdf.decor";
+type Decor = { tab: "numbers" | "mark"; format: string; pos: "bc" | "br" | "tr"; start: number; skipFirst: boolean; header: string; footer: string; wm: string; diagonal: boolean; color: "gray" | "red" | "blue"; opacity: number };
+const decor: Decor = { tab: "numbers", format: "Стр. {n} из {N}", pos: "bc", start: 1, skipFirst: false, header: "", footer: "", wm: "КОПИЯ", diagonal: true, color: "gray", opacity: 20 };
+try { Object.assign(decor, JSON.parse(localStorage.getItem(DECOR_KEY) || "{}")); } catch { /* по умолчанию */ }
+const segOn = (id: string, v: string) => { for (const b of $$<HTMLButtonElement>("button", $(id))) b.classList.toggle("on", b.dataset.v === v); };
+function renderDecor() {
+  segOn("decorTabs", decor.tab);
+  for (const s of $$<HTMLElement>("section[data-decor]", decorDlg)) s.hidden = s.dataset.decor !== decor.tab;
+  segOn("numFormat", decor.format);
+  segOn("numPos", decor.pos);
+  segOn("wmAngle", decor.diagonal ? "diag" : "flat");
+  segOn("wmColor", decor.color);
+  $("decorGo").textContent = decor.tab === "numbers" ? "Пронумеровать" : "Добавить знак";
+}
+function openDecor(tab: Decor["tab"]) {
+  if (!doc) return toast("Сначала откройте PDF");
+  decor.tab = tab;
+  $<HTMLInputElement>("numStart").value = String(decor.start);
+  $<HTMLInputElement>("numSkipFirst").checked = decor.skipFirst;
+  $<HTMLInputElement>("hdrText").value = decor.header;
+  $<HTMLInputElement>("ftrText").value = decor.footer;
+  $<HTMLInputElement>("wmText").value = decor.wm;
+  $<HTMLInputElement>("wmOpacity").value = String(decor.opacity);
+  renderDecor();
+  decorDlg.showModal();
+}
+decorDlg.addEventListener("click", (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button");
+  const box = b?.parentElement;
+  if (!b || !box) return;
+  if (box.id === "decorTabs") decor.tab = b.dataset.v as Decor["tab"];
+  else if (box.id === "numFormat") decor.format = b.dataset.v!;
+  else if (box.id === "numPos") decor.pos = b.dataset.v as Decor["pos"];
+  else if (box.id === "wmAngle") decor.diagonal = b.dataset.v === "diag";
+  else if (box.id === "wmColor") decor.color = b.dataset.v as Decor["color"];
+  else if (box.id === "wmPresets") $<HTMLInputElement>("wmText").value = b.textContent!;
+  else return;
+  renderDecor();
+});
+$("decorGo").addEventListener("click", async () => {
+  decor.start = Math.max(0, parseInt($<HTMLInputElement>("numStart").value, 10) || 1);
+  decor.skipFirst = $<HTMLInputElement>("numSkipFirst").checked;
+  decor.header = $<HTMLInputElement>("hdrText").value;
+  decor.footer = $<HTMLInputElement>("ftrText").value;
+  decor.wm = $<HTMLInputElement>("wmText").value;
+  decor.opacity = +$<HTMLInputElement>("wmOpacity").value;
+  try { localStorage.setItem(DECOR_KEY, JSON.stringify(decor)); } catch { /* не запомним */ }
+  const { addNumbers, addWatermark } = await import("./decorate");
+  if (decor.tab === "numbers") {
+    if (!decor.format && !decor.header.trim() && !decor.footer.trim()) return toast("Выберите номер или впишите колонтитул", true);
+    decorDlg.close();
+    await pageOp("Страницы пронумерованы", (b) => addNumbers(b, { format: decor.format, pos: decor.pos, start: decor.start, skipFirst: decor.skipFirst, header: decor.header, footer: decor.footer }));
+  } else {
+    if (!decor.wm.trim()) return toast("Впишите текст водяного знака", true);
+    decorDlg.close();
+    await pageOp("Водяной знак добавлен", (b) => addWatermark(b, { text: decor.wm, diagonal: decor.diagonal, color: decor.color, opacity: decor.opacity / 100 }));
+  }
 });
 
 // ---------- Экспорт в другие форматы ----------
@@ -2236,14 +2360,28 @@ $("bugSend").addEventListener("click", async () => {
   btn.disabled = true;
   say("info", "Отправляю…");
   try {
-    await reportError(what, errorLog.slice().reverse());
+    const how = await reportError(what, errorLog.slice().reverse());
     $<HTMLTextAreaElement>("bugText").value = "";
-    say("ok", "Отчёт отправлен в IT. Спасибо!");
+    say("ok", how === "folder" ? "Отчёт записан в папку отчётов IT. Спасибо!" : "Отчёт отправлен в IT. Спасибо!");
   } catch (e) {
     say("bad", e instanceof Error ? e.message : String(e));
   } finally {
     btn.disabled = false;
   }
+});
+
+$("bugSave").addEventListener("click", async () => {
+  const v = $("bugVerdict");
+  try {
+    const name = await reportSave($<HTMLTextAreaElement>("bugText").value.trim(), errorLog.slice().reverse());
+    if (name) { v.className = "verdict ok"; v.textContent = `Отчёт сохранён: ${name}. Передайте файл администратору`; v.hidden = false; }
+  } catch (e) { v.className = "verdict bad"; v.textContent = String(e); v.hidden = false; }
+});
+$("bugSave").hidden = !desktop;
+$("bugCopy").addEventListener("click", async () => {
+  const text = await reportPreview($<HTMLTextAreaElement>("bugText").value.trim(), errorLog.slice().reverse());
+  await navigator.clipboard.writeText(text).catch(() => {});
+  toast("Текст отчёта скопирован — вставьте его в письмо или сообщение администратору");
 });
 
 setTool("none");

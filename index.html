@@ -61,6 +61,8 @@
             <button data-export="compare">Сравнить с другой версией…</button>
             <button data-export="versions" id="versionsItem">Версии файла…</button>
             <hr><small class="menu-title">Страницы и файлы</small>
+            <button data-export="numbers">Нумерация и колонтитулы…</button>
+            <button data-export="watermark">Водяной знак…</button>
             <button data-export="split">Разделить на части…</button>
             <button data-export="merge">Объединить с другими PDF…</button>
             <button data-export="batch">Обработать несколько файлов…</button>
@@ -146,6 +148,7 @@
         <div class="thumbs" id="thumbs"></div>
         </div>
         <div class="pane" id="outlinePane" hidden>
+          <div class="side-tools"><button type="button" class="btn ghost small" id="markAdd" title="Закладка на текущую страницу">{{plus}}<span>Закладка</span></button></div>
           <div class="outline" id="outlineList"></div>
         </div>
         <div class="pane" id="notesPane" hidden>
@@ -324,9 +327,13 @@
 
         <section data-sec="bug">
           <label class="field"><span>Что случилось</span><textarea id="bugText" rows="3" placeholder="Что делали и что пошло не так"></textarea></label>
-          <button type="button" class="btn ghost small" id="bugSend">Сообщить об ошибке</button>
+          <div class="row-wrap">
+            <button type="button" class="btn primary small" id="bugSend">Отправить</button>
+            <button type="button" class="btn ghost small" id="bugSave">Сохранить в файл…</button>
+            <button type="button" class="btn ghost small" id="bugCopy">Скопировать текст</button>
+          </div>
           <div class="verdict" id="bugVerdict" hidden></div>
-          <small class="muted">Отчёт уйдёт в IT вместе с вашей учётной записью Windows, именем компьютера и последними ошибками программы. Нужен интернет.</small>
+          <small class="muted">В отчёт попадут ваша учётная запись Windows, имя компьютера и последние ошибки программы — текст документов не попадает. Нет связи с сервером — сохраните отчёт в файл и передайте администратору.</small>
         </section>
       </form>
     </dialog>
@@ -469,6 +476,59 @@
         <footer>
           <button class="btn ghost" value="cancel">Отмена</button>
           <button class="btn primary" value="ok">Открыть</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog class="sheet" id="decorDlg">
+      <form method="dialog">
+        <header><h2 id="decorTitle">Оформление страниц</h2></header>
+        <div class="seg" id="decorTabs">
+          <button type="button" data-v="numbers">Нумерация и колонтитулы</button>
+          <button type="button" data-v="mark">Водяной знак</button>
+        </div>
+        <section data-decor="numbers" class="decor-opts">
+          <div class="field"><span>Номер страницы</span>
+            <div class="seg" id="numFormat">
+              <button type="button" data-v="{n}">3</button>
+              <button type="button" data-v="Стр. {n}">Стр. 3</button>
+              <button type="button" data-v="Стр. {n} из {N}">Стр. 3 из 10</button>
+              <button type="button" data-v="">Без номера</button>
+            </div>
+          </div>
+          <div class="field"><span>Где</span>
+            <div class="seg" id="numPos">
+              <button type="button" data-v="bc">Внизу по центру</button>
+              <button type="button" data-v="br">Внизу справа</button>
+              <button type="button" data-v="tr">Вверху справа</button>
+            </div>
+          </div>
+          <div class="decor-row">
+            <label class="field"><span>Начать с номера</span><input type="text" id="numStart" inputmode="numeric" value="1" autocomplete="off"></label>
+            <label class="switch"><span><b>Без номера на первой странице</b></span><input type="checkbox" id="numSkipFirst"><i></i></label>
+          </div>
+          <label class="field"><span>Вверху слева (шифр, название)</span><input type="text" id="hdrText" placeholder="Например: Договор № 42" autocomplete="off"></label>
+          <label class="field"><span>Внизу слева</span><input type="text" id="ftrText" placeholder="Например: Для служебного пользования" autocomplete="off"></label>
+        </section>
+        <section data-decor="mark" class="decor-opts">
+          <label class="field"><span>Текст</span><input type="text" id="wmText" value="КОПИЯ" autocomplete="off"></label>
+          <span class="chips" id="wmPresets">
+            <button type="button">КОПИЯ</button><button type="button">ЧЕРНОВИК</button><button type="button">ОБРАЗЕЦ</button><button type="button">ДЛЯ СЛУЖЕБНОГО ПОЛЬЗОВАНИЯ</button>
+          </span>
+          <div class="decor-row">
+            <div class="field"><span>Направление</span>
+              <div class="seg" id="wmAngle"><button type="button" data-v="diag">Наискось</button><button type="button" data-v="flat">Прямо</button></div>
+            </div>
+            <div class="field"><span>Цвет</span>
+              <div class="seg" id="wmColor"><button type="button" data-v="gray">Серый</button><button type="button" data-v="red">Красный</button><button type="button" data-v="blue">Синий</button></div>
+            </div>
+          </div>
+          <label class="field"><span>Насыщенность</span><input type="range" id="wmOpacity" min="8" max="60" value="20"></label>
+        </section>
+        <small class="muted">Добавится на все страницы и попадёт в файл. Отменить — Ctrl+Z.</small>
+        <footer>
+          <button class="btn ghost" value="cancel">Отмена</button>
+          <button type="button" class="btn primary" id="decorGo">Добавить</button>
         </footer>
       </form>
     </dialog>

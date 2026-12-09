@@ -19,6 +19,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 #[cfg(target_os = "macos")]
 mod macos;
 mod seal;
+mod secure;
 mod update;
 
 #[derive(Default)]
@@ -387,6 +388,21 @@ fn clear_backups(app: AppHandle) -> usize {
     backups_dir(&app).map_or(0, |d| prune_backups(&d, Duration::ZERO))
 }
 
+/// После замазывания: все прежние версии этого файла удаляются — иначе незамазанный текст 14 дней лежал бы
+/// в «Резервных копиях». Веб-часть зовёт это сразу после записи замазанного файла на диск.
+#[tauri::command]
+fn purge_versions(app: AppHandle, id: usize) -> Result<usize, String> {
+    let path = app.state::<Files>().get(id)?;
+    let dir = backups_dir(&app).ok_or("нет папки данных")?;
+    let key = path.to_string_lossy().to_lowercase();
+    let (gone, keep): (Vec<Version>, Vec<Version>) = read_index(&dir).into_iter().partition(|v| v.path.to_string_lossy().to_lowercase() == key);
+    for v in &gone {
+        let _ = fs::remove_file(dir.join(&v.file));
+    }
+    write_index(&dir, &keep);
+    Ok(gone.len())
+}
+
 #[derive(Serialize)]
 struct VersionItem {
     index: usize,
@@ -484,6 +500,34 @@ async fn update_install(app: AppHandle) -> Result<(), String> {
     update::launch(&setup)?;
     app.exit(0);
     Ok(())
+}
+
+/// Шифрование ключом учётной записи (secure.rs): тело запроса — данные, ответ — зашифрованные/расшифрованные байты.
+#[tauri::command]
+fn secure_available() -> bool {
+    secure::available()
+}
+
+#[tauri::command]
+fn protect(request: Request<'_>) -> Result<Response, String> {
+    let InvokeBody::Raw(bytes) = request.body() else { return Err("ожидались байты".into()) };
+    secure::protect(bytes).map(Response::new)
+}
+
+#[tauri::command]
+fn unprotect(request: Request<'_>) -> Result<Response, String> {
+    let InvokeBody::Raw(bytes) = request.body() else { return Err("ожидались байты".into()) };
+    secure::unprotect(bytes).map(Response::new)
+}
+
+/// Имя для штампов и комментариев по умолчанию: полное имя из домена, иначе имя входа без домена.
+#[tauri::command]
+fn user_name() -> String {
+    let full = secure::full_name();
+    if !full.is_empty() {
+        return full;
+    }
+    login().rsplit(['\\', '/']).next().unwrap_or_default().to_string()
 }
 
 /// Системный шрифт Windows для нового текста при правке PDF. Только из белого списка: веб-часть
@@ -713,7 +757,7 @@ fn send_report(url: &str, r: &Report) -> Result<(), String> {
         .post(url)
         .header("X-Report-Key", REPORT_KEY)
         .send_json(r)
-        .map_err(|_| "Нет связи с сервером. Проверьте интернет и попробуйте ещё раз".to_string())?;
+        .map_err(|_| "Нет связи с сервером. Нажмите «Сохранить в файл…» и передайте отчёт администратору".to_string())?;
     let status = resp.status().as_u16();
     let body = resp.body_mut().read_to_string().unwrap_or_default();
     report_accepted(status, &body)
@@ -737,9 +781,94 @@ fn report_accepted(status: u16, body: &str) -> Result<(), String> {
 /// «Сообщить об ошибке»: программа сама отправляет отчёт в IT — описание, последние ошибки,
 /// учётную запись Windows, имя компьютера, версии Windows и программы. Текст документов не отправляется.
 #[tauri::command]
-async fn report_error(message: String, errors: Vec<String>) -> Result<(), String> {
+async fn report_error(message: String, errors: Vec<String>) -> Result<String, String> {
     let r = report(message, errors);
-    tauri::async_runtime::spawn_blocking(move || send_report(REPORT_URL, &r)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        // папка, которую задал IT (внутренняя сеть без интернета), важнее адреса, вшитого при сборке
+        if let Some(dir) = report_dir() {
+            return save_report_to(&dir, &r).map(|_| "folder".to_string());
+        }
+        if REPORT_URL.is_empty() {
+            return Err("В этой сборке отправка отчётов не настроена. Нажмите «Сохранить в файл…» и передайте файл администратору".into());
+        }
+        send_report(REPORT_URL, &r).map(|()| "sent".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Папка для отчётов во внутренней сети (закрытый контур без интернета): LUMEN_REPORT_DIR при сборке или
+/// HKCU\Software\Lumen PDF\ReportDir (IT задаёт групповой политикой). Программа кладёт туда текстовый файл.
+const REPORT_DIR: Option<&str> = option_env!("LUMEN_REPORT_DIR");
+
+fn report_dir() -> Option<PathBuf> {
+    let given = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty()).map(PathBuf::from);
+    REPORT_DIR.map(String::from).and_then(given).or_else(|| {
+        #[cfg(windows)]
+        {
+            let k = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(r"Software\Lumen PDF").ok()?;
+            k.get_value::<String, _>("ReportDir").ok().and_then(given)
+        }
+        #[cfg(not(windows))]
+        None
+    })
+}
+
+/// Отчёт текстом — для файла и для «Скопировать».
+fn report_text(r: &Report) -> String {
+    let (y, mo, d, h, mi) = local_now();
+    let mut t = format!(
+        "Lumen PDF — отчёт об ошибке\r\n\r\nПользователь: {}\r\nКомпьютер: {}\r\nСистема: {}\r\nВерсия: {}\r\nВремя: {d:02}.{mo:02}.{y:04} {h:02}:{mi:02}\r\n\r\nЧто случилось:\r\n{}\r\n",
+        r.user,
+        r.computer,
+        r.os,
+        r.version,
+        if r.message.trim().is_empty() { "(без описания)" } else { r.message.trim() }
+    );
+    if !r.errors.is_empty() {
+        t.push_str("\r\nПоследние ошибки программы:\r\n");
+        for e in &r.errors {
+            t.push_str(&format!("- {e}\r\n"));
+        }
+    }
+    t
+}
+
+fn report_file_name(r: &Report) -> String {
+    let (y, mo, d, h, mi) = local_now();
+    let user = r.user.rsplit(['\\', '/']).next().unwrap_or("");
+    safe_name(&format!("Отчёт Lumen PDF {y:04}-{mo:02}-{d:02} {h:02}-{mi:02} {user} {}.txt", r.computer))
+}
+
+fn save_report_to(dir: &Path, r: &Report) -> Result<PathBuf, String> {
+    let path = free_path(dir, &report_file_name(r));
+    let mut bytes = vec![0xEF, 0xBB, 0xBF]; // с BOM — «Блокнот» и почта не путают кодировку
+    bytes.extend_from_slice(report_text(r).as_bytes());
+    write_atomic(&path, &bytes).map_err(|e| format!("Не удалось записать отчёт в {}: {e}", dir.display()))?;
+    Ok(path)
+}
+
+/// «Сохранить в файл…»: системное окно, отчёт текстом. None — отменили.
+#[tauri::command]
+async fn report_save(app: AppHandle, message: String, errors: Vec<String>) -> Result<Option<String>, String> {
+    let r = report(message, errors);
+    let name = report_file_name(&r);
+    let Some(path) = app.dialog().file().set_title("Сохранить отчёт").set_file_name(&name).add_filter("Текст", &["txt"]).blocking_save_file() else {
+        return Ok(None);
+    };
+    let path = path.into_path().map_err(|e| e.to_string())?;
+    let dir = path.parent().ok_or("нет папки")?.to_path_buf();
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(report_text(&r).as_bytes());
+    write_atomic(&path, &bytes).map_err(|e| format!("Не удалось сохранить отчёт: {e}"))?;
+    let _ = dir;
+    Ok(Some(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
+}
+
+/// Текст отчёта — для кнопки «Скопировать».
+#[tauri::command]
+fn report_preview(message: String, errors: Vec<String>) -> String {
+    report_text(&report(message, errors))
 }
 
 fn url_decode(s: &str) -> String {
@@ -864,7 +993,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![initial_files, open_pdf, read_file, save_file, open_url, recent_files, open_recent, clear_recent, system_font, app_integrity, integrity_status, update_check, update_kind, update_install, report_error, printers, print_silent, open_backups, clear_backups, open_pdfs, pick_folder, save_near, file_versions, read_version])
+        .invoke_handler(tauri::generate_handler![initial_files, open_pdf, read_file, save_file, open_url, recent_files, open_recent, clear_recent, system_font, app_integrity, integrity_status, update_check, update_kind, update_install, report_error, report_save, report_preview, purge_versions, secure_available, protect, unprotect, user_name, printers, print_silent, open_backups, clear_backups, open_pdfs, pick_folder, save_near, file_versions, read_version])
         .build(tauri::generate_context!())
         .expect("не удалось запустить Lumen PDF")
         .run(|_app, _event| {

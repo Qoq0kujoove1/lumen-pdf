@@ -29,7 +29,7 @@ ureq = { version = "3", features = ["json", "platform-verifier"] }
 # Только Windows: печать без окна (WebView2), принтеры, версия системы, память
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
-windows = { version = "0.62", features = ["Win32_System_SystemInformation", "Win32_Graphics_Printing"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_Graphics_Printing", "Win32_Security_Cryptography", "Win32_Security_Authentication_Identity"] }
 webview2-com = "0.39"
 
 # Только macOS: местное время (localtime_r)

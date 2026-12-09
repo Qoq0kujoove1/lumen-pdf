@@ -676,16 +676,14 @@ try {
     await shot("18-integrity");
     await closeSet();
     await openSet("bug");
-    // сообщить об ошибке: пустое описание — подсказка; без интернета — честный отказ, письмо не открывается
+    // сообщить об ошибке: пустое описание — подсказка; в браузере — честный отказ с подсказкой скопировать текст
     const toastIs = (t) => page.waitForFunction((t) => document.getElementById("bugVerdict").textContent.startsWith(t), {}, t);
     await page.$eval("#bugSend", (b) => b.scrollIntoView());
     await page.click("#bugSend");
     await toastIs("Опишите");
     await page.type("#bugText", "Не сохраняется файл");
-    await page.setOfflineMode(true);
     await page.click("#bugSend");
-    await toastIs("Нет связи с сетью");
-    await page.setOfflineMode(false);
+    await toastIs("Отчёт отправляет установленная программа");
     assert.equal(await page.$eval("#bugText", (t) => t.value), "Не сохраняется файл", "описание не должно пропасть");
     await shot("19-bug-report");
     await page.$eval("#bugText", (t) => (t.value = ""));
@@ -827,6 +825,88 @@ try {
     await page.waitForFunction(() => !document.querySelector("#tabList .tab.on .dot"));
     for (let i = 0; i < 20 && (await drafts()).length; i++) await new Promise((r) => setTimeout(r, 100));
     assert.deepEqual(await drafts(), [], "после сохранения черновик остался");
+  });
+
+  await step("закладки: добавить, переименовать, удалить (Ctrl+Z возвращает)", async () => {
+    await open("book.pdf");
+    await page.click("#outlineTab");
+    await page.waitForSelector("#outlinePane:not([hidden]) .outline a");
+    const titles = () => page.$$eval("#outlineList > ul > li > div > a", (a) => a.map((x) => x.textContent));
+    await page.evaluate(() => { window.__prompt = window.prompt; });
+    // добавить на страницу 2 — встанет по порядку страниц, после «Глава 1»
+    await page.evaluate(() => { document.getElementById("pageNum").value = "2"; document.getElementById("pageNum").dispatchEvent(new Event("change")); });
+    await page.waitForFunction(() => document.getElementById("pageNum").value === "2");
+    await page.evaluate(() => { window.prompt = () => "Раздел на стр. 2"; });
+    await page.click("#markAdd");
+    await page.waitForFunction(() => [...document.querySelectorAll("#outlineList > ul > li > div > a")].some((a) => a.textContent === "Раздел на стр. 2"), { timeout: 10000 });
+    assert.deepEqual(await titles(), ["Глава 1", "Раздел на стр. 2", "Глава 2", "Глава 3"]);
+    // переименовать «Глава 3»
+    await page.evaluate(() => { window.prompt = () => "Заключение"; });
+    await page.hover("#outlineList > ul > li:nth-child(4) > div");
+    await page.click("#outlineList > ul > li:nth-child(4) > div > .ed[data-act='rename']");
+    await page.waitForFunction(() => [...document.querySelectorAll("#outlineList > ul > li > div > a")].some((a) => a.textContent === "Заключение"), { timeout: 10000 });
+    // удалить «Глава 2»
+    await page.hover("#outlineList > ul > li:nth-child(3) > div");
+    await page.click("#outlineList > ul > li:nth-child(3) > div > .ed[data-act='del']");
+    await page.waitForFunction(() => document.querySelectorAll("#outlineList > ul > li").length === 3, { timeout: 10000 });
+    assert.deepEqual(await titles(), ["Глава 1", "Раздел на стр. 2", "Заключение"]);
+    await shot("23a-outline-edit");
+    // переход по переименованной закладке ведёт туда же, куда вела «Глава 3»
+    await page.click("#outlineList > ul > li:nth-child(3) > div > a");
+    await page.waitForFunction(() => document.getElementById("pageNum").value === "5", { timeout: 5000 });
+    await page.evaluate(() => { window.prompt = window.__prompt; });
+    await page.keyboard.down("Control"); await page.keyboard.press("z"); await page.keyboard.up("Control");
+    await page.waitForFunction(() => document.querySelectorAll("#outlineList > ul > li").length === 4, { timeout: 10000 });
+    await page.click('#sideTabs [data-pane="pages"]');
+  });
+
+  await step("нумерация, колонтитул и водяной знак попадают в файл", async () => {
+    await open("ru-text.pdf");
+    const menu = async (kind) => {
+      await page.click("#exportBtn");
+      await page.click(`[data-export="${kind}"]`);
+      await page.waitForSelector("#decorDlg[open]");
+    };
+    await menu("numbers");
+    await page.click('#numFormat [data-v="Стр. {n} из {N}"]');
+    await page.click('#numPos [data-v="br"]');
+    await page.$eval("#hdrText", (e) => (e.value = ""));
+    await page.type("#hdrText", "Шифр Д-42");
+    await shot("24a-numbers-dialog");
+    await page.click("#decorGo");
+    await page.waitForFunction(() => !document.querySelector("#decorDlg[open]") && document.getElementById("busy").hidden, { timeout: 30000 });
+    await menu("watermark");
+    await page.click("#wmPresets button:nth-child(1)");
+    await page.click('#wmAngle [data-v="diag"]');
+    await page.click("#decorGo");
+    await page.waitForFunction(() => !document.querySelector("#decorDlg[open]") && document.getElementById("busy").hidden, { timeout: 30000 });
+    await page.waitForSelector(".page[data-page-number='1'] .textLayer span", { timeout: 20000 });
+    await new Promise((r) => setTimeout(r, 500));
+    await shot("24b-numbers-watermark");
+    await exportTxt();
+    const text = new TextDecoder().decode((await saved()).bytes);
+    const total = await pagesCount();
+    assert.match(text, new RegExp(`Стр\\. 1 из ${total}`), "нет номера первой страницы");
+    assert.match(text, new RegExp(`Стр\\. ${total} из ${total}`), "нет номера последней страницы");
+    assert.equal((text.match(/Шифр Д-42/g) || []).length, total, "колонтитул не на всех страницах");
+    assert.equal((text.match(/КОПИЯ/g) || []).length, total, "водяной знак не на всех страницах");
+  });
+
+  await step("страницы перетаскиваются на вкладку другого документа", async () => {
+    await open("ru-text.pdf");
+    const before = await pagesCount();
+    await open("form.pdf");
+    const thumb = await (await page.waitForSelector(".thumb[data-i='0']")).boundingBox();
+    const tab = await (await page.$("#tabList .tab:not(.on)")).boundingBox();
+    await page.mouse.move(thumb.x + thumb.width / 2, thumb.y + thumb.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(thumb.x + thumb.width / 2 + 20, thumb.y + thumb.height / 2 + 10, { steps: 4 });
+    await page.mouse.move(tab.x + tab.width / 2, tab.y + tab.height / 2, { steps: 12 });
+    assert.ok(await page.$("#tabList .tab.drop-tab"), "вкладка не подсвечена при наведении");
+    await page.mouse.up();
+    await page.waitForFunction((f) => document.getElementById("docTitle").textContent === f && document.getElementById("busy").hidden, { timeout: 20000 }, "ru-text.pdf");
+    await page.waitForFunction((n) => document.querySelectorAll(".pdfViewer .page").length === n, { timeout: 20000 }, before + 1);
+    await shot("24c-pages-to-tab");
   });
 
   assert.deepEqual(errors.filter((e) => !/favicon/.test(e)), [], "ошибки в консоли");

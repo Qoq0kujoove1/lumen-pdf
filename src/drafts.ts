@@ -3,10 +3,16 @@
 // удаление с --remove-data). Каждая запущенная копия программы отмечается раз в 10 с; черновики копии,
 // которая давно не отмечалась, при следующем запуске предлагаем восстановить.
 
+import { canProtect, protect, unprotect } from "./secure";
+
 // байты — ArrayBuffer, не Blob: движок Safari (окно программы на Mac) не умеет класть Blob в IndexedDB;
 // черновики прежних версий ещё могут лежать как Blob — их тоже читаем (draftBytes)
-export type Draft = { id: string; session: string; name: string; time: number; bytes: ArrayBuffer | Blob };
-export const draftBytes = async (d: Draft) => new Uint8Array(d.bytes instanceof Blob ? await d.bytes.arrayBuffer() : d.bytes);
+// enc — байты зашифрованы ключом учётной записи Windows (secure.ts)
+export type Draft = { id: string; session: string; name: string; time: number; bytes: ArrayBuffer | Blob; enc?: boolean };
+export async function draftBytes(d: Draft) {
+  const raw = new Uint8Array(d.bytes instanceof Blob ? await d.bytes.arrayBuffer() : d.bytes);
+  return d.enc ? unprotect(raw) : raw;
+}
 
 export const session = crypto.randomUUID();
 const ALIVE = "as-pdf.alive";
@@ -28,8 +34,11 @@ async function run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRe
   });
 }
 
-export const putDraft = (id: string, name: string, bytes: Uint8Array) =>
-  run("readwrite", (s) => s.put({ id, session, name, time: Date.now(), bytes: bytes.slice().buffer as ArrayBuffer } satisfies Draft));
+export async function putDraft(id: string, name: string, bytes: Uint8Array) {
+  const enc = await canProtect();
+  const data = enc ? await protect(bytes) : bytes.slice();
+  return run("readwrite", (s) => s.put({ id, session, name, time: Date.now(), bytes: data.buffer as ArrayBuffer, enc } satisfies Draft));
+}
 export const dropDraft = (id: string) => run("readwrite", (s) => s.delete(id)).catch(() => {});
 const all = () => run<Draft[]>("readonly", (s) => s.getAll());
 

@@ -49,10 +49,19 @@ export const openUrl = (url: string) => (desktop ? invoke("open_url", { url }) :
  * Учётную запись, имя компьютера и версию Windows добавляет Rust — веб-части они не видны.
  */
 export async function reportError(message: string, errors: string[]) {
-  if (!navigator.onLine) throw new Error("Нет связи с сетью — отчёт не отправить. Попробуйте позже или сообщите администратору");
-  if (!desktop) throw new Error("Отчёт отправляет установленная программа. Из браузера сообщите администратору");
-  await invoke("report_error", { message, errors });
+  if (!desktop) throw new Error("Отчёт отправляет установленная программа. Из браузера скопируйте текст и передайте администратору");
+  // sent — на сервер, folder — файлом в папку отчётов во внутренней сети
+  return invoke<"sent" | "folder">("report_error", { message, errors });
 }
+/** Отчёт текстовым файлом в выбранное место; null — отменили. */
+export const reportSave = (message: string, errors: string[]) => invoke<string | null>("report_save", { message, errors });
+/** Текст отчёта для «Скопировать» (в программе — с учётной записью и компьютером). */
+export const reportPreview = (message: string, errors: string[]) =>
+  desktop ? invoke<string>("report_preview", { message, errors }) : Promise.resolve(`Lumen PDF — отчёт об ошибке\n\nЧто случилось:\n${message || "(без описания)"}\n${errors.length ? "\nПоследние ошибки программы:\n" + errors.map((e) => "- " + e).join("\n") : ""}`);
+/** Полное имя из учётной записи (для штампов и комментариев по умолчанию). */
+export const userName = () => (desktop ? invoke<string>("user_name").catch(() => "") : Promise.resolve(""));
+/** После замазывания — удалить прежние версии этого файла из «Резервных копий». */
+export const purgeVersions = (id: number) => invoke<number>("purge_versions", { id });
 
 /** Принтеры Windows (только в программе; в браузере — null, там печать через окно браузера). В macOS список пуст
  * и system_dialog: принтер, копии и две стороны выбираются в системном окне печати. */

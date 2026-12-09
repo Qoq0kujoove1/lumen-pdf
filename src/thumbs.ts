@@ -1,5 +1,5 @@
 // Миниатюры страниц: рисуются лениво при прокрутке, выбор (Ctrl — добавить, Shift — диапазон),
-// перетаскивание для смены порядка. Перетаскивание — на событиях указателя, не HTML5: в программе файлы в окно
+// перетаскивание для смены порядка и на другую вкладку (страницы добавятся в конец того документа). Перетаскивание — на событиях указателя, не HTML5: в программе файлы в окно
 // принимает Tauri (так у них есть путь), а при этом HTML5-перетаскивание внутри страницы в WebView2 не работает.
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { lowMemory } from "./perf";
@@ -8,6 +8,8 @@ type Events = {
   go: (page: number) => void;
   select: (sel: number[]) => void;
   move: (order: number[]) => void;
+  /** Страницы (индексы с 0) брошены на вкладку другого документа. */
+  toTab: (pages: number[], tabKey: number) => void;
 };
 
 export class Thumbs {
@@ -152,6 +154,7 @@ export class Thumbs {
     const x = this.target(e);
     this.clearMarks();
     x?.t.classList.add(x.after ? "drop-after" : "drop-before");
+    this.tabUnder(e)?.classList.add("drop-tab");
     // у края списка — прокручиваем
     const b = this.box.getBoundingClientRect();
     const dy = e.clientY < b.top + 40 ? -12 : e.clientY > b.bottom - 40 ? 12 : 0;
@@ -162,10 +165,12 @@ export class Thumbs {
   private up(e: PointerEvent) {
     if (!this.dragFrom || !this.doc) return this.endDrag();
     const x = this.target(e);
+    const tab = this.tabUnder(e);
     const moving = this.dragFrom;
     this.endDrag();
     this.justDragged = true;
     setTimeout(() => { this.justDragged = false; }, 0);
+    if (tab) return this.on.toTab(moving, +tab.dataset.key!);
     if (!x) return;
     const rest = Array.from({ length: this.doc.numPages }, (_, i) => i).filter((i) => !moving.includes(i));
     const at = rest.filter((i) => i < x.at).length;
@@ -192,7 +197,13 @@ export class Thumbs {
     return { t, at: +t.dataset.i! + (after ? 1 : 0), after };
   }
 
+  /** Вкладка другого документа под указателем. */
+  private tabUnder(e: PointerEvent) {
+    return document.elementFromPoint(e.clientX, e.clientY)?.closest<HTMLElement>(".tab[data-key]:not(.on)") ?? null;
+  }
+
   private clearMarks() {
     this.box.querySelectorAll(".drop-before,.drop-after").forEach((t) => t.classList.remove("drop-before", "drop-after"));
+    document.querySelectorAll(".drop-tab").forEach((t) => t.classList.remove("drop-tab"));
   }
 }

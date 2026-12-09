@@ -1,5 +1,7 @@
 // Подпись: нарисовать мышью/пером или взять картинку (подпись, печать). Результат — PNG с прозрачным фоном,
 // дальше он ставится на страницу как обычная картинка (редактор «stamp» pdf.js) — её можно двигать и растягивать.
+import { canProtect, isSealed, openText, sealText } from "./secure";
+
 export const SIGN_KEY = "as-pdf.signature";
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -117,8 +119,10 @@ export function setupSignature(onReady: (png: File) => void) {
 
   const saved = () => { try { return localStorage.getItem(SIGN_KEY); } catch { return null; } };
   savedBtn.addEventListener("click", async () => {
-    const url = saved();
-    if (!url) return;
+    const stored = saved();
+    if (!stored) return;
+    let url: string;
+    try { url = await openText(stored); } catch { savedBtn.hidden = true; return; } // с другого компьютера — не прочесть
     const img = new Image();
     img.src = url;
     await img.decode();
@@ -135,7 +139,8 @@ export function setupSignature(onReady: (png: File) => void) {
     const c = trim(mode === "draw" ? (drawn ? pad : document.createElement("canvas")) : image ?? document.createElement("canvas"));
     if (!c) return;
     if (($("signRemember") as HTMLInputElement).checked) {
-      try { localStorage.setItem(SIGN_KEY, c.toDataURL("image/png")); } catch { /* хранилище недоступно — просто не запоминаем */ }
+      // ключом учётной записи Windows: скопированная на другой компьютер подпись не расшифруется
+      sealText(c.toDataURL("image/png")).then((v) => localStorage.setItem(SIGN_KEY, v)).catch(() => { /* не запоминаем */ });
     }
     emit(c);
   });
@@ -147,4 +152,12 @@ export function setupSignature(onReady: (png: File) => void) {
     dlg.returnValue = "";
     dlg.showModal();
   };
+}
+
+/** Подпись, запомненная до шифрования, — зашифровать на месте (при запуске программы). */
+export async function sealStoredSignature() {
+  let v: string | null = null;
+  try { v = localStorage.getItem(SIGN_KEY); } catch { return; }
+  if (!v || isSealed(v) || !(await canProtect())) return;
+  try { localStorage.setItem(SIGN_KEY, await sealText(v)); } catch { /* оставим как было */ }
 }
