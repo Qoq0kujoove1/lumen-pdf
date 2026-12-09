@@ -1,6 +1,6 @@
 {
   "name": "lumen-pdf",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Lumen PDF — просмотр и редактирование PDF для сотрудников",
   "scripts": {
     "assets": "node scripts/copy-assets.mjs",

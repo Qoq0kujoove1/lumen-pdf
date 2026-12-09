@@ -48,6 +48,7 @@
             <button data-sec="save" id="setSaveItem">{{save}}Сохранение</button>
             <button data-sec="sign">{{sign}}Подпись и штампы</button>
             <button data-sec="auth">{{shield}}Подлинность</button>
+            <button data-sec="update" id="setUpdateItem">{{update}}Обновления</button>
             <button data-sec="bug">{{bug}}Ошибка в программе</button>
             <hr><small class="menu-foot">Lumen PDF <span id="appVersion"></span></small>
           </div>
@@ -183,6 +184,13 @@
           <button class="icon small" id="zoomIn" title="Увеличить (Ctrl +)">{{plus}}</button>
         </div>
 
+        <div class="update-pill glass" id="updatePill" hidden role="status">
+          {{update}}
+          <span id="updatePillText">Доступна новая версия</span>
+          <button class="btn ghost small" id="updateNotes">Что нового</button>
+          <button class="btn primary small" id="updateGo">Обновить</button>
+          <button class="icon small" id="updateLater" title="Напомнить при следующем запуске">{{close}}</button>
+        </div>
         <div class="ocr-pill glass" id="ocrPill" hidden role="status">
           {{scan}}
           <span id="ocrPillText">Распознаю текст…</span>
@@ -305,6 +313,13 @@
           </div>
           <label class="field"><span>Эталон из вики (64 знака)</span><input type="text" id="refHash" placeholder="Вставьте SHA-256" autocomplete="off" spellcheck="false"></label>
           <div class="verdict" id="verdict" hidden></div>
+        </section>
+
+        <section data-sec="update">
+          <div class="row-between"><span>Установлена версия <b id="updCurrent"></b></span><button type="button" class="btn ghost small" id="updCheck">Проверить сейчас</button></div>
+          <small class="muted" id="updSource"></small>
+          <div class="verdict" id="updVerdict" hidden></div>
+          <button type="button" class="btn primary small" id="updGo" hidden>Обновить</button>
         </section>
 
         <section data-sec="bug">
@@ -454,6 +469,19 @@
         <footer>
           <button class="btn ghost" value="cancel">Отмена</button>
           <button class="btn primary" value="ok">Открыть</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog class="sheet" id="updateDlg">
+      <form method="dialog">
+        <header><h2 id="updDlgTitle">Lumen PDF</h2></header>
+        <small class="muted" id="updDlgMeta"></small>
+        <div class="update-notes" id="updDlgNotes"></div>
+        <p class="note-text">Документы сохранятся, программа закроется и через несколько секунд откроется в новой версии.</p>
+        <footer>
+          <button class="btn ghost" value="cancel">Позже</button>
+          <button type="button" class="btn primary" id="updDlgGo">Обновить</button>
         </footer>
       </form>
     </dialog>

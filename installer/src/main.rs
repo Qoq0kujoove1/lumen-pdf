@@ -3,7 +3,10 @@
 // Программа зашита внутрь сжатой; после распаковки сверяем SHA-256 с отпечатком, посчитанным при сборке.
 //
 // Ключи запуска: без ключей — установка с окном; --quiet — установка без окна (для IT и тестов);
-// --uninstall — удаление с окном; --uninstall --quiet [--remove-data] — удаление без окна.
+// --update — обновление из программы: без окна, дождаться её закрытия, сохранить прежние ярлык на рабочем столе
+// и связь с PDF, после установки снова открыть программу; --uninstall — удаление с окном;
+// --uninstall --quiet [--remove-data] — удаление без окна.
+// Установщик, запущенный с сетевого диска, запоминает эту папку — оттуда программа берёт обновления.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod sys;
@@ -149,6 +152,7 @@ fn do_install(app: Option<&AppHandle>, opts: &InstallOpts) -> Result<(), String>
         sys::unregister_pdf();
     }
     sys::notify_assoc_changed();
+    sys::remember_update_dir();
     step(app, "Готово", 1.0);
     Ok(())
 }
@@ -186,6 +190,7 @@ fn do_uninstall(remove_data: bool) -> Result<(), String> {
             let _ = fs::remove_dir_all(d);
         }
     }
+    sys::forget_vendor_key();
     sys::notify_assoc_changed();
     Ok(())
 }
@@ -212,9 +217,37 @@ fn open_default_apps() {
     sys::shell_open(&format!("ms-settings:defaultapps?registeredAppUser={}", APP.replace(' ', "%20")));
 }
 
+/// Обновление из программы (--update): она уже закрывается — ждём до минуты, ставим с прежними настройками
+/// установки и запускаем снова. Ошибку показываем окном: окна установщика в этом режиме нет.
+fn run_update() -> i32 {
+    let dir = sys::install_dir();
+    let exe = dir.join(EXE);
+    for _ in 0..120 {
+        if !sys::is_running(&exe) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let fresh = !exe.exists();
+    let opts = InstallOpts { desktop: sys::desktop_link().exists(), associate: fresh || sys::pdf_registered() };
+    match do_install(None, &opts) {
+        Ok(()) => {
+            let _ = std::process::Command::new(&exe).current_dir(&dir).spawn();
+            0
+        }
+        Err(e) => {
+            sys::message_box(&format!("Обновление не установлено: {e}"));
+            1
+        }
+    }
+}
+
 fn main() {
     sys::harden_dll_search();
     let quiet = arg("--quiet");
+    if arg("--update") {
+        std::process::exit(sys::with_com(run_update));
+    }
 
     // Временная копия программы удаления: дождаться, пока основная закроется, и убрать папку программы.
     if let Some(dir) = std::env::args().skip_while(|a| a != "--cleanup").nth(1) {

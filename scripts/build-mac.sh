@@ -18,6 +18,9 @@ fi
 if [ -z "${LUMEN_REPORT_KEY:-}" ] && [ -f scripts/report-key.txt ]; then export LUMEN_REPORT_KEY="$(head -n1 scripts/report-key.txt)"; fi
 [ -n "${LUMEN_REPORT_KEY:-}" ] || echo "Внимание: нет scripts/report-key.txt — «Сообщить об ошибке» в этой сборке не будет отправлять отчёты"
 
+# обновления (как в Windows): проверочный ключ — из ключа подписи UPDATE_SIGNING_KEY или scripts/update-key.txt
+if pub="$(node scripts/update-manifest.mjs pubkey 2>/dev/null)" && [ -n "${pub}" ]; then export LUMEN_UPDATE_PUBKEY="${pub}"; else echo "Внимание: нет ключа подписи обновлений — в этой сборке проверки обновлений не будет"; fi
+
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 npm ci
 # Подпись Apple Developer ID и нотаризация — если заданы переменные (секреты в GitHub, см. README):

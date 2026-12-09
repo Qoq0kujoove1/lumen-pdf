@@ -122,5 +122,12 @@ export const clearBackups = () => invoke<number>("clear_backups");
 export type SealStatus = { state: "ok" | "bad" | "dev" | "skip" | "error" | "pending"; detail: string; expected: string; actual: string };
 export const integrityStatus = () => invoke<SealStatus>("integrity_status");
 
+/** Обновления (Rust update.rs): источник — сетевая папка или релизы GitHub, файл обновления подписан. */
+export type UpdateInfo = { available: boolean; current: string; version: string; date: string; notes: string; size: number };
+export const updateKind = () => (desktop ? invoke<"folder" | "web" | "none">("update_kind") : Promise.resolve("none" as const));
+export const updateCheck = () => invoke<UpdateInfo>("update_check");
+/** Скачать, сверить и запустить установку; программа закроется сама. */
+export const updateInstall = () => invoke("update_install");
+
 /** SHA-256 файла программы (только в программе). */
 export const appIntegrity = () => (desktop ? invoke<{ path: string; sha256: string }>("app_integrity") : Promise.resolve(null));

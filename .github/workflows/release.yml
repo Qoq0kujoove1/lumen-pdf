@@ -23,6 +23,10 @@ jobs:
       - run: npm ci
       - name: Установщик и MSI
         shell: cmd
+        env:
+          # обновления: программа смотрит последний релиз этого репозитория; latest.json подписан ключом из секрета
+          LUMEN_UPDATE_SOURCE: https://github.com/${{ github.repository }}/releases/latest/download
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-setup.ps1
       - uses: actions/upload-artifact@v5
         with:
@@ -49,6 +53,8 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          LUMEN_UPDATE_SOURCE: https://github.com/${{ github.repository }}/releases/latest/download
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
       - uses: actions/upload-artifact@v5
         with:
           name: macos
@@ -70,6 +76,15 @@ jobs:
         run: |
           for f in Lumen\ PDF*; do mv "$f" "${f// /-}"; done
           sha256sum Lumen-* | awk '{ print toupper($1) "  " $2 }' | tee SHA256SUMS.txt
+      - name: Файл обновлений (latest.json и подпись)
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -n "$UPDATE_SIGNING_KEY" ]; then
+            node scripts/update-manifest.mjs write out --windows "$(cd out && ls Lumen-PDF-Setup-*.exe)" --macos "$(cd out && ls *.dmg)"
+          else
+            echo "нет секрета UPDATE_SIGNING_KEY — релиз без файла обновлений"
+          fi
       - name: Релиз
         env:
           GH_TOKEN: ${{ github.token }}
@@ -102,4 +117,4 @@ jobs:
             echo
             echo "Проверить: Windows — \`Get-FileHash <файл>\` в PowerShell, macOS — \`shasum -a 256 <файл>\` в Терминале."
           } > notes.md
-          gh release create "$TAG" out/Lumen-* out/SHA256SUMS.txt --title "Lumen PDF ${TAG#v}" --notes-file notes.md
+          gh release create "$TAG" out/Lumen-* out/SHA256SUMS.txt $(ls out/latest.json out/latest.json.sig 2>/dev/null) --title "Lumen PDF ${TAG#v}" --notes-file notes.md

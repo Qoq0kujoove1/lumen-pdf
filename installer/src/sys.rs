@@ -231,6 +231,40 @@ pub fn register_pdf(exe: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Связь с PDF уже есть (обновление её сохраняет).
+pub fn pdf_registered() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER).open_subkey(format!(r"Software\Classes\{PROGID}")).is_ok()
+}
+
+/// Папка установщика на сетевом диске — источник обновлений для программы (HKCU\Software\Lumen PDF\UpdateDir).
+/// С локального диска (в том числе обновление из %TEMP%) прежнее значение не трогаем.
+pub fn remember_update_dir() {
+    let Some(dir) = env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) else { return };
+    if !is_network(&dir) {
+        return;
+    }
+    if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(VENDOR_KEY) {
+        let _ = k.set_value("UpdateDir", &dir.to_string_lossy().into_owned());
+    }
+}
+
+/// \\сервер\папка или буква сетевого диска.
+fn is_network(dir: &Path) -> bool {
+    let s = dir.to_string_lossy();
+    if s.starts_with(r"\\") && !s.starts_with(r"\\?\") {
+        return true;
+    }
+    let Some(root) = s.get(..3).filter(|r| r.ends_with(":\\")) else { return false };
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOTE: u32 = 4;
+    unsafe { GetDriveTypeW(&HSTRING::from(root)) == DRIVE_REMOTE }
+}
+
+/// Удаление программы: раздел с Capabilities и папкой обновлений целиком.
+pub fn forget_vendor_key() {
+    let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(VENDOR_KEY);
+}
+
 pub fn unregister_pdf() {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{PROGID}"));
@@ -238,7 +272,7 @@ pub fn unregister_pdf() {
         let _ = k.delete_value(PROGID);
     }
     let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\Applications\{EXE}"));
-    let _ = hkcu.delete_subkey_all(VENDOR_KEY);
+    let _ = hkcu.delete_subkey_all(CAPS);
     if let Ok(k) = hkcu.open_subkey_with_flags(r"Software\RegisteredApplications", winreg::enums::KEY_SET_VALUE) {
         let _ = k.delete_value(APP);
     }

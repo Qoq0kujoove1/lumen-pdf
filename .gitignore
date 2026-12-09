@@ -20,6 +20,9 @@ dist-mac/
 # ключ приёма отчётов и настоящий конфиг приёмника — не в git
 scripts/report-key.txt
 scripts/report-url.txt
+# ключ подписи обновлений и путь к папке обновлений внутренней сборки
+scripts/update-key.txt
+scripts/update-source.txt
 # прежнее название программы — для переноса данных при обновлении, только во внутренней сборке
 scripts/legacy.env
 server/report-config.php

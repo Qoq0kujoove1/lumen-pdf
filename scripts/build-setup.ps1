@@ -19,6 +19,13 @@ if (-not $env:LUMEN_REPORT_KEY -and (Test-Path "$PSScriptRoot\report-key.txt")) 
 if (-not $env:LUMEN_REPORT_URL -and (Test-Path "$PSScriptRoot\report-url.txt")) { $env:LUMEN_REPORT_URL = (Get-Content "$PSScriptRoot\report-url.txt" -TotalCount 1).Trim() }
 if (-not $env:LUMEN_REPORT_KEY -or -not $env:LUMEN_REPORT_URL) { Write-Warning "нет scripts\report-url.txt или scripts\report-key.txt — в этой сборке «Сообщить об ошибке» не будет отправлять отчёты" }
 
+# Обновления: проверочный ключ — из ключа подписи (UPDATE_SIGNING_KEY или scripts\update-key.txt, не в git; создать —
+# node scripts\update-manifest.mjs newkey); источник — scripts\update-source.txt (папка или адрес, не в git). Без
+# источника программа берёт папку, из которой запускали установщик с сетевого диска. Без ключа — проверки нет.
+$pub = node "$PSScriptRoot\update-manifest.mjs" pubkey
+if ($LASTEXITCODE -eq 0 -and $pub) { $env:LUMEN_UPDATE_PUBKEY = $pub } else { Write-Warning "нет ключа подписи обновлений — в этой сборке проверки обновлений не будет" }
+if (-not $env:LUMEN_UPDATE_SOURCE -and (Test-Path "$PSScriptRoot\update-source.txt")) { $env:LUMEN_UPDATE_SOURCE = (Get-Content "$PSScriptRoot\update-source.txt" -TotalCount 1 -Encoding UTF8).Trim() }
+
 # Прежнее название программы (если её ставили под другим именем): строки ИМЯ=значение в scripts\legacy.env
 # (не в git) — LUMEN_LEGACY_APP, LUMEN_LEGACY_IDENT, LUMEN_LEGACY_PROGID, LUMEN_LEGACY_REGKEY. С ними программа
 # при первом запуске переносит прежние настройки, а установщик убирает старую установку
@@ -87,6 +94,11 @@ try {
   $lines = @(Get-ChildItem $out -Filter "Lumen PDF*" | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.Name })
   $lines += "{0}  Lumen PDF.exe (установленная программа, версия $version)" -f (Get-FileHash $app -Algorithm SHA256).Hash
   $lines | Set-Content "$out\SHA256.txt" -Encoding UTF8
+  # Файл обновлений: IT кладёт в папку обновлений установщик, latest.json и latest.json.sig
+  if ($env:LUMEN_UPDATE_PUBKEY) {
+    node "$PSScriptRoot\update-manifest.mjs" write $out --windows "Lumen PDF Setup $version.exe"
+    if ($LASTEXITCODE) { throw "не удалось подписать файл обновлений" }
+  }
   Get-ChildItem $out -Filter "Lumen PDF*" | ForEach-Object { "{0}  {1:N1} МБ" -f $_.Name, ($_.Length / 1MB) }
   $lines
 } finally {

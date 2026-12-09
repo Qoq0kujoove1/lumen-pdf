@@ -63,7 +63,7 @@ powershell -ExecutionPolicy Bypass -File scripts\new-signing-cert.ps1
 - **На компьютере сборки** после `scripts\build-setup.ps1`: в конце вывода три строки «…: подписан «Lumen PDF», с меткой времени» — для программы, установщика и MSI.
 - **На компьютере сотрудника** (после `gpupdate /force` или перезагрузки): правой кнопкой по установщику → «Свойства» → «Цифровые подписи» → «Сведения» → «Эта цифровая подпись действительна». Или в PowerShell:
   ```powershell
-  Get-AuthenticodeSignature "\\сервер\папка\Lumen PDF Setup 0.3.0.exe"
+  Get-AuthenticodeSignature "\\сервер\папка\Lumen PDF Setup 0.4.0.exe"
   ```
   Status должен быть `Valid`. Если `UnknownError` — групповая политика с сертификатом до этого компьютера ещё не дошла.
 

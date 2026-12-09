@@ -554,6 +554,11 @@ dialog input[type=number] { width: 100px; height: 38px; padding: 0 10px; border:
 #splitEvery { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 
 /* Распознавание в фоне: плашка внизу слева, не мешает работать */
+/* Доступна новая версия — справа внизу, не мешает работе */
+.update-pill { position: absolute; right: 16px; bottom: 16px; z-index: 4; display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 14px; border-radius: 999px; max-width: calc(100% - 32px); animation: rise-left .3s var(--ease); }
+.update-pill > svg { width: 18px; height: 18px; color: var(--accent-text); flex: none; }
+.update-pill span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; font-weight: 600; color: var(--ink); }
+.update-notes { max-height: 300px; overflow: auto; white-space: pre-wrap; font-size: 13.5px; line-height: 1.5; color: var(--ink); padding: 12px 14px; border-radius: 12px; background: var(--paper); user-select: text; }
 .ocr-pill { position: absolute; left: 16px; bottom: 16px; z-index: 4; display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 14px; border-radius: 999px; max-width: calc(100% - 32px); animation: rise-left .3s var(--ease); }
 .ocr-pill > svg { width: 18px; height: 18px; color: var(--accent-text); flex: none; }
 .ocr-pill span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; color: var(--ink); }

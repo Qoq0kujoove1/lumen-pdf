@@ -26,7 +26,7 @@ import { pageLines, type Line } from "./lines";
 import { historyBudget, lowMemory, maxCanvasPixels, printDpi } from "./perf";
 import { ACCENTS, applyLook, loadSettings, onSystemTheme, saveSettings, type Settings } from "./settings";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { appIntegrity, integrityStatus, reportError, systemFont, type SealStatus } from "./platform";
+import { appIntegrity, integrityStatus, reportError, systemFont, updateCheck, updateInstall, updateKind, type SealStatus, type UpdateInfo } from "./platform";
 import { initPrint, parseRange } from "./printdlg";
 import { chapters, destPage, readOutline, type Dest, type OutlineItem } from "./outline";
 import { columnOrder } from "./columns";
@@ -1948,6 +1948,102 @@ if (desktop) {
   integrityStatus().then((s) => { if (s.state !== "pending") onSeal(s); }).catch(console.error);
 }
 
+// ---------- Обновления (Rust update.rs) ----------
+// Через минуту после запуска и потом раз в сутки — в фоне и молча; найдено новое — плашка справа внизу.
+// Ставится только по кнопке: документы сохраняются, программа закрывается, установщик открывает её снова.
+const updateDlg = $<HTMLDialogElement>("updateDlg");
+let upd: UpdateInfo | null = null;
+let updKind: "folder" | "web" | "none" = "none";
+let updChecked: Date | null = null;
+let updError = "";
+const mbText = (n: number) => `${(n / 1048576).toFixed(1).replace(".", ",")} МБ`;
+async function checkUpdates(manual = false) {
+  if (!desktop || updKind === "none") return;
+  try {
+    upd = await updateCheck();
+    updError = "";
+  } catch (e) {
+    updError = String(e);
+    if (manual) toast(updError, true);
+  }
+  updChecked = new Date();
+  if (upd?.available) {
+    $("updatePillText").textContent = `Доступна версия ${upd.version}`;
+    $("updatePill").hidden = false;
+  }
+  if (settingsDlg.open) renderUpdateState();
+}
+function renderUpdateState() {
+  $("updCurrent").textContent = __APP_VERSION__;
+  $("updSource").textContent = updKind === "folder" ? "Обновления берутся из сетевой папки, которую указал администратор"
+    : updKind === "web" ? "Обновления берутся со страницы выпусков программы в интернете"
+    : "В этой сборке проверка обновлений не настроена";
+  ($("updCheck") as HTMLButtonElement).disabled = updKind === "none";
+  const v = $("updVerdict");
+  const time = updChecked?.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  v.hidden = !updChecked;
+  $("updGo").hidden = !upd?.available;
+  if (!updChecked) return;
+  if (updError) { v.className = "verdict bad"; v.textContent = updError; return; }
+  v.className = "verdict " + (upd?.available ? "info" : "ok");
+  v.textContent = upd?.available ? `Доступна версия ${upd.version} (${mbText(upd.size)})` : `У вас последняя версия (проверено в ${time})`;
+}
+function showUpdateNotes() {
+  if (!upd) return;
+  $("updDlgTitle").textContent = `Lumen PDF ${upd.version}`;
+  $("updDlgMeta").textContent = [upd.date && new Date(upd.date).toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" }), mbText(upd.size)].filter(Boolean).join(" · ");
+  $("updDlgNotes").textContent = upd.notes || "Описание изменений не приложено.";
+  updateDlg.showModal();
+}
+async function runUpdate() {
+  if (!upd?.available || locked()) return;
+  await flushAuto();
+  // что не записалось в файл (новый документ, ошибка записи), лежит в черновиках — их предложат после перезапуска
+  if (anyDirty() && !confirm("В открытых документах есть изменения, которые не сохранены в файлы. Они останутся черновиками и откроются после обновления. Обновить сейчас?")) return;
+  updateDlg.close();
+  settingsDlg.close();
+  $("updatePill").hidden = true;
+  const bar = $("busyBar"), fill = bar.firstElementChild as HTMLElement;
+  busy(`Скачиваю обновление ${upd.version}…`);
+  bar.hidden = false;
+  fill.style.width = "0%";
+  const off = await listen<{ done: number; total: number }>("lumen://update-progress", (e) => {
+    fill.style.width = `${Math.round((e.payload.done / e.payload.total) * 100)}%`;
+    if (e.payload.done === e.payload.total) busy("Устанавливаю — программа откроется снова через несколько секунд…");
+  });
+  try {
+    await updateInstall(); // при успехе программа закрывается
+  } catch (e) {
+    off();
+    busy(null);
+    bar.hidden = true;
+    $("updatePill").hidden = false;
+    toast(`Обновление не установлено: ${e}`, true);
+  }
+}
+$("updateNotes").addEventListener("click", showUpdateNotes);
+$("updateGo").addEventListener("click", runUpdate);
+$("updDlgGo").addEventListener("click", runUpdate);
+$("updGo").addEventListener("click", runUpdate);
+$("updateLater").addEventListener("click", () => { $("updatePill").hidden = true; });
+$("updCheck").addEventListener("click", async () => {
+  const b = $("updCheck") as HTMLButtonElement;
+  b.disabled = true;
+  b.textContent = "Проверяю…";
+  await checkUpdates(true);
+  b.textContent = "Проверить сейчас";
+  renderUpdateState();
+});
+$("setUpdateItem").hidden = !desktop;
+if (desktop) {
+  updateKind().then((k) => {
+    updKind = k;
+    if (k === "none") return;
+    setTimeout(() => checkUpdates(), 60_000);
+    setInterval(() => checkUpdates(), 24 * 3600_000);
+  }).catch(console.error);
+}
+
 // ---------- Клавиши ----------
 // Escape закрывает открытое окно раньше всех: pdf.js перехватывает Escape, когда на странице выделена
 // пометка, и без этого окно настроек или подписи не закрывалось.
@@ -2066,6 +2162,7 @@ function openSettings(sec: string) {
   $("setTitle").textContent = setMenu.querySelector(`[data-sec="${sec}"]`)?.textContent?.trim() ?? "Настройки";
   $("bugVerdict").hidden = true;
   settingsDlg.showModal();
+  if (sec === "update") renderUpdateState();
   if (sec !== "auth") return;
   renderSealState();
   appIntegrity().then((r) => {

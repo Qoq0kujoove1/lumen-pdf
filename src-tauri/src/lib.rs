@@ -19,6 +19,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 #[cfg(target_os = "macos")]
 mod macos;
 mod seal;
+mod update;
 
 #[derive(Default)]
 struct Files(Mutex<Vec<PathBuf>>);
@@ -446,6 +447,45 @@ fn integrity_status() -> seal::Status {
     seal::status()
 }
 
+/// Есть ли новая версия (update.rs). Ошибка — источник недоступен или подпись не та.
+#[tauri::command]
+async fn update_check() -> Result<update::Info, String> {
+    tauri::async_runtime::spawn_blocking(update::check).await.map_err(|e| e.to_string())?
+}
+
+/// Откуда берутся обновления: folder, web или none (в этой сборке не настроено).
+#[tauri::command]
+fn update_kind() -> &'static str {
+    update::kind()
+}
+
+#[derive(Serialize, Clone)]
+struct UpdateProgress {
+    done: u64,
+    total: u64,
+}
+
+/// Скачивает найденное обновление (ход — событием lumen://update-progress), сверяет и запускает установку;
+/// программа закрывается, установщик откроет её снова. Документы веб-часть сохраняет до вызова.
+#[tauri::command]
+async fn update_install(app: AppHandle) -> Result<(), String> {
+    let h = app.clone();
+    let setup = tauri::async_runtime::spawn_blocking(move || {
+        let mut last = 0u64;
+        update::download(|done, total| {
+            if done == total || done - last >= 512 * 1024 {
+                last = done;
+                let _ = h.emit_to("main", "lumen://update-progress", UpdateProgress { done, total });
+            }
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    update::launch(&setup)?;
+    app.exit(0);
+    Ok(())
+}
+
 /// Системный шрифт Windows для нового текста при правке PDF. Только из белого списка: веб-часть
 /// не может прочитать через эту команду произвольный файл.
 #[tauri::command]
@@ -824,7 +864,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![initial_files, open_pdf, read_file, save_file, open_url, recent_files, open_recent, clear_recent, system_font, app_integrity, integrity_status, report_error, printers, print_silent, open_backups, clear_backups, open_pdfs, pick_folder, save_near, file_versions, read_version])
+        .invoke_handler(tauri::generate_handler![initial_files, open_pdf, read_file, save_file, open_url, recent_files, open_recent, clear_recent, system_font, app_integrity, integrity_status, update_check, update_kind, update_install, report_error, printers, print_silent, open_backups, clear_backups, open_pdfs, pick_folder, save_near, file_versions, read_version])
         .build(tauri::generate_context!())
         .expect("не удалось запустить Lumen PDF")
         .run(|_app, _event| {
