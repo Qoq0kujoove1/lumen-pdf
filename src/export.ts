@@ -34,7 +34,10 @@ export async function print(doc: PDFDocumentProxy, pages: number[], onProgress: 
     for (const [i, n] of pages.entries()) {
       const img = new Image();
       img.src = URL.createObjectURL(await toBlob(await renderPage(doc, n, printDpi), "image/jpeg"));
-      box.append(img);
+      const sheet = document.createElement("div"); // один лист бумаги (стили — @media print в styles.css)
+      sheet.className = "sheet";
+      sheet.append(img);
+      box.append(sheet);
       onProgress(i + 1, pages.length);
     }
     document.body.append(box);

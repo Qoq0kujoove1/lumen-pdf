@@ -549,7 +549,12 @@ dialog.print footer .muted { margin-right: auto; font-size: 13px; }
   body.printing > :not(#printBox) { display: none !important; }
   body.printing { overflow: visible; background: #fff; }
   body.printing #printBox { display: block; }
-  #printBox img { display: block; width: 100%; break-after: page; }
+  /* Каждая страница — ровно один лист: блок во весь лист, картинка вписана в него. Раньше картинка шла во всю
+     ширину с разрывом после неё — малейшее превышение высоты листа уходило на следующий, и после каждой страницы
+     получался пустой лист (на двусторонней печати обороты оставались чистыми). */
+  #printBox .sheet { width: 100vw; height: 100vh; overflow: hidden; display: flex; align-items: center; justify-content: center; break-inside: avoid; }
+  #printBox .sheet + .sheet { break-before: page; }
+  #printBox .sheet img { display: block; max-width: 100%; max-height: 100%; }
   @page { margin: 0; }
 }
 .thumbs.reordering, .thumbs.reordering * { cursor: grabbing; user-select: none; }

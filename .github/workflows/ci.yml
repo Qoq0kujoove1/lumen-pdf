@@ -31,6 +31,8 @@ jobs:
         run: cargo test --lib
       - name: Умная заливка
         run: node tests/inpaint.test.ts
+      - name: Печать — одна страница на лист
+        run: node tests/print-pages.mjs
       - name: Сквозные тесты в Chrome
         shell: bash
         env:

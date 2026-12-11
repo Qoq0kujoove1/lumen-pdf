@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Lumen PDF Setup",
   "mainBinaryName": "Lumen PDF Setup",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "identifier": "app.lumen.pdf.setup",
   "build": {
     "frontendDist": "ui"

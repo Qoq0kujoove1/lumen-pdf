@@ -1,6 +1,6 @@
 [package]
 name = "lumen-pdf"
-version = "0.4.0"
+version = "0.4.1"
 description = "Lumen PDF — просмотр и редактирование PDF"
 edition = "2024"
 license = "MIT"
