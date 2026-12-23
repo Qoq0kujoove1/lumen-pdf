@@ -1032,6 +1032,28 @@ try {
     for (const ref of ["C2:D2", "A2:A3", "B2:B3", "E2:E3", "A6:D6"]) assert.match(sheet, new RegExp(`<mergeCell ref="${ref}"/>`));
   });
 
+  await step("Word: таблица без вертикальных линий, повёрнутый текст и водяной знак", async () => {
+    await open("turned.pdf");
+    const exportAs = async (id) => {
+      await page.keyboard.down("Control"); await page.keyboard.press("e"); await page.keyboard.up("Control");
+      await page.waitForSelector("#exportDlg[open]");
+      await page.click(`.fmt[data-v="${id}"]`);
+      await page.click('#exportPages [data-v="all"]');
+      await page.click("#exportGo");
+      return new TextDecoder().decode((await saved()).bytes);
+    };
+    const doc = await exportAs("docx"); // zip без сжатия — XML виден прямо в байтах
+    assert.equal((doc.match(/<w:tbl>/g) ?? []).length, 1);
+    const cells = [...doc.matchAll(/<w:tc>([\s\S]*?)<\/w:tc>/g)].map((m) => m[1].replace(/<[^>]+>/g, ""));
+    for (const t of ["Папка-регистратор", "1 350", "Факт"]) assert.ok(cells.includes(t), `нет ячейки «${t}»: ${cells.join(" | ")}`);
+    assert.ok(!cells.some((c) => /обычный абзац/.test(c)), "абзац после таблицы попал в неё");
+    const boxes = [...doc.matchAll(/<a:xfrm rot="(\d+)">[\s\S]*?<\/wps:txbx>/g)].map((m) => [Math.round(+m[1] / 60000), m[0].replace(/<[^>]+>/g, "")]);
+    assert.deepEqual(boxes.sort((a, b) => a[0] - b[0]), [[90, "Подпись и дата"], [270, "Инв. № 4517-ВН"], [315, "КОПИЯ"]]);
+    const mark = doc.match(/<w:color w:val="([0-9a-f]{2})[0-9a-f]{4}"\/>(?:(?!<w:t[ >]).)*<w:t[^>]*>КОПИЯ/)?.[1];
+    assert.ok(parseInt(mark, 16) > 200, `полупрозрачный знак должен остаться светлым, а он #${mark}…`);
+    assert.match(await exportAs("csv"), /\nТовар;План;Факт\r\nБумага А4;1 200;1 350\r\n/);
+  });
+
   await step("электронная подпись: верна, а после подмены байта — нет", async () => {
     await open("signed.pdf");
     await page.waitForSelector("#sigBanner:not([hidden])", { timeout: 15000 });
@@ -1149,9 +1171,15 @@ try {
     }
     const title = (t) => page.waitForFunction((x) => document.getElementById("docTitle").textContent === x && document.getElementById("busy").hidden, { timeout: 10000 }, `Договор поставки ${t}.pdf`);
     await title("16");
-    const visible = () => page.evaluate(() => { const l = document.getElementById("tabList").getBoundingClientRect(), t = document.querySelector("#tabList .tab.on").getBoundingClientRect(); return t.left >= l.left - 1 && t.right <= l.right + 1; });
+    const visible = () => page.evaluate(() => { const l = document.getElementById("tabList").getBoundingClientRect(), t = document.querySelector("#tabList .tab.on").getBoundingClientRect(); return t.left >= l.left - 4 && t.right <= l.right + 4; }); // допуск 4 точки — рамка вкладки
     assert.ok(await visible(), "открытая последней вкладка не видна в полосе");
     assert.equal(await page.$eval("#tabAll", (e) => e.textContent), "Все: 16");
+    // окно стало уже — активная вкладка остаётся на виду
+    await page.setViewport({ width: 1100, height: 900 });
+    await new Promise((r) => setTimeout(r, 400));
+    assert.ok(await visible(), "после сужения окна активная вкладка ушла за край");
+    await page.setViewport({ width: 1440, height: 900 });
+    await new Promise((r) => setTimeout(r, 400));
     await page.click("#tabPrev");
     await title("15");
     await page.click("#tabNext");

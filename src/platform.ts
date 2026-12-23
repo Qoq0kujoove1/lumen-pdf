@@ -4,6 +4,9 @@ import { invoke } from "@tauri-apps/api/core";
 
 export const desktop = "__TAURI_INTERNALS__" in window;
 
+/** Случайный номер. crypto.randomUUID есть только по https и на localhost, а сайт во внутренней сети бывает и по http. */
+export const uid = () => crypto.randomUUID?.() ?? [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
 /** Файл, открытый с диска в программе: по id его можно перезаписать. */
 export type Opened = { file: File; id?: number };
 type FileRef = { id: number; name: string };
@@ -144,6 +147,17 @@ export const appIntegrity = () => (desktop ? invoke<{ path: string; sha256: stri
 /** Политики IT из реестра (HKLM/HKCU\Software\Policies\Lumen PDF); в браузере их нет. */
 export type Policies = { autosave?: boolean | null; remember_signature?: boolean | null; updates?: boolean | null; department?: string | null; update_dir?: string | null; report_dir?: string | null };
 export const policies = async (): Promise<Policies> => (desktop ? invoke<Policies>("policies") : {});
+
+/** Подпись средствами Windows: и ГОСТ, если есть криптопровайдер, и доверие к сертификату. null — не в программе для Windows. */
+export type NativeVerdict = { signature: "ok" | "bad" | "unsupported"; trust: "" | "trusted" | "untrusted_root" | "partial" | "expired" | "revoked" | "bad"; revocation_unknown: boolean };
+export async function verifySignature(sig: Uint8Array, data: Uint8Array, at: Date | null): Promise<NativeVerdict | null> {
+  if (!desktop) return null;
+  const body = new Uint8Array(4 + sig.length + data.length);
+  new DataView(body.buffer).setUint32(0, sig.length, true);
+  body.set(sig, 4);
+  body.set(data, 4 + sig.length);
+  return invoke<NativeVerdict>("verify_signature", body, { headers: { "x-time": at ? String(at.getTime()) : "" } });
+}
 
 /** Документ Word или Excel → PDF рядом с ним (Office или LibreOffice на компьютере). null — отменили выбор. */
 export async function convertOffice(): Promise<Opened | null> {

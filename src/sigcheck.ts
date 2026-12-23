@@ -1,9 +1,9 @@
 // Проверка электронных подписей в PDF. Подпись PDF — это CMS (PKCS #7) над байтами файла, кроме самой подписи
 // (/ByteRange). Проверяем: (1) целостность — хэш подписанных байтов совпадает с хэшем внутри подписи;
 // (2) саму подпись — открытым ключом сертификата подписанта (RSA, RSA-PSS, ECDSA — средствами WebCrypto);
-// (3) дописано ли что-то в файл после подписи. Доверие к сертификату (цепочка до корня, отзыв) не проверяем:
-// корневых сертификатов организации у программы нет. ГОСТ (хэш «Стрибог») браузер не считает — для таких
-// подписей показываем подписанта и время, а проверку честно называем недоступной (нужен КриптоПро).
+// (3) дописано ли что-то в файл после подписи. ГОСТ (хэш «Стрибог») браузер не считает, и корневых сертификатов
+// у веб-части нет. Поэтому в программе для Windows то же самое спрашиваем у системы (native, sigverify.rs):
+// она проверяет и ГОСТ, если установлен КриптоПро или другой криптопровайдер, и доверие к сертификату.
 import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber, PDFString, type PDFObject } from "pdf-lib";
 
 // ---------- DER ----------
@@ -88,6 +88,9 @@ const GOST = /^1\.2\.643\./;
 const CURVE: Record<string, string> = { "1.2.840.10045.3.1.7": "P-256", "1.3.132.0.34": "P-384", "1.3.132.0.35": "P-521" };
 
 // ---------- Результат ----------
+/** Ответ системы о подписи (platform.ts verifySignature). */
+type Verdict = { signature: "ok" | "bad" | "unsupported"; trust: "" | "trusted" | "untrusted_root" | "partial" | "expired" | "revoked" | "bad"; revocation_unknown: boolean };
+export type NativeCheck = (sig: Uint8Array, data: Uint8Array, at: Date | null) => Promise<Verdict | null>;
 export type SigCheck = {
   field: string;
   signer: string;
@@ -110,6 +113,9 @@ export type SigCheck = {
   certValid: boolean | null;
   selfSigned: boolean;
   timestamp: boolean;
+  /** доверие к сертификату по хранилищу Windows; пусто — не проверялось */
+  trust: Verdict["trust"];
+  revocationUnknown: boolean;
   error?: string;
 };
 
@@ -162,14 +168,14 @@ function pdfDate(s: string): Date | null {
 const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 /** Проверка всех подписей. bytes — файл как есть на диске (а не пересохранённый). */
-export async function checkSignatures(bytes: Uint8Array): Promise<SigCheck[]> {
+export async function checkSignatures(bytes: Uint8Array, native: NativeCheck = async () => null): Promise<SigCheck[]> {
   const pdf = await PDFDocument.load(bytes, { updateMetadata: false, ignoreEncryption: true });
   const out: SigCheck[] = [];
   for (const { field, v } of signatureDicts(pdf)) {
     const r: SigCheck = {
       field, signer: str(v.lookup(PDFName.of("Name"))), org: "", email: "", issuer: "", signedAt: pdfDate(str(v.lookup(PDFName.of("M")))),
       reason: str(v.lookup(PDFName.of("Reason"))), location: str(v.lookup(PDFName.of("Location"))), algorithm: "", gost: false,
-      integrity: "unknown", signature: "unknown", wholeFile: false, certValid: null, selfSigned: false, timestamp: false,
+      integrity: "unknown", signature: "unknown", wholeFile: false, certValid: null, selfSigned: false, timestamp: false, trust: "", revocationUnknown: false,
     };
     out.push(r);
     try {
@@ -182,7 +188,17 @@ export async function checkSignatures(bytes: Uint8Array): Promise<SigCheck[]> {
       const signed = new Uint8Array(b + d);
       signed.set(bytes.subarray(a, a + b));
       signed.set(bytes.subarray(c, c + d), b);
-      await verifyCms(contents.asBytes(), signed, r);
+      const der = contents.asBytes();
+      await verifyCms(der, signed, r);
+      const n = await native(der.subarray(0, outerEnd(der)), signed, r.signedAt).catch(() => null);
+      if (n) {
+        r.trust = n.trust;
+        r.revocationUnknown = n.revocation_unknown;
+        // что веб-часть проверить не смогла (ГОСТ), берём у системы; «не сходится» от любой из двух — не сходится
+        if (n.signature === "bad") r.signature = "bad";
+        else if (n.signature === "ok" && r.signature === "unknown") r.signature = "ok";
+        if (r.gost && n.signature !== "unsupported") r.integrity = n.signature;
+      }
     } catch (e) {
       r.error = (e as Error).message;
     }
@@ -240,7 +256,7 @@ async function verifyCms(der: Uint8Array, signed: Uint8Array, r: SigCheck) {
   if (from && to) r.certValid = at >= from && at <= to;
   const hash = HASH[digestOid];
   r.algorithm = r.gost ? "ГОСТ Р 34.10/34.11" : `${hash ?? digestOid}${sigAlg.startsWith("1.2.840.10045") ? " / ECDSA" : sigAlg === "1.2.840.113549.1.1.10" ? " / RSA-PSS" : " / RSA"}`;
-  if (r.gost || !hash) return; // проверить нечем
+  if (r.gost || !hash || !crypto.subtle) return; // проверить нечем (crypto.subtle нет на сайте без https)
 
   const actual = new Uint8Array(await crypto.subtle.digest(hash, signed as BufferSource));
   if (signedAttrs) r.integrity = digest && sameBytes(actual, digest) ? "ok" : "bad";

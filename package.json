@@ -1,6 +1,6 @@
 {
   "name": "lumen-pdf",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Lumen PDF — просмотр и редактирование PDF для сотрудников",
   "scripts": {
     "assets": "node scripts/copy-assets.mjs",
@@ -28,7 +28,7 @@
   "devDependencies": {
     "@tauri-apps/cli": "2.13.0",
     "oxlint": "1.98.0",
-    "playwright": "1.49.1",
+    "playwright": "1.66.1",
     "puppeteer-core": "25.19.0",
     "typescript": "7.0.2",
     "vite": "8.4.0"

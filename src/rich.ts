@@ -4,7 +4,7 @@
 // Строки одного абзаца склеиваются в настоящий абзац (выделяется и оформляется целиком), строки в нём
 // кончаются там же, где в PDF. Ширину текста подгоняем межбуквенным интервалом (шрифт Word может быть
 // чуть шире или уже исходного). Картинки — отдельными рисунками на своих местах за текстом.
-import { natural, type PageLayout, type PageTable, type Picture, type Row, type Run } from "./layout";
+import { natural, type PageLayout, type PageTable, type Picture, type Row, type Run, type Turned } from "./layout";
 import { cellAt, type Cell } from "./tables";
 import { zip } from "./zip";
 
@@ -141,6 +141,14 @@ function tableXml({ t, cells }: Placed) {
  */
 export function sheetRows(page: PageLayout) {
   const { flow, placed } = splitTables(page.rows, page.tables ?? []);
+  // повёрнутый текст: в ячейке таблицы — в неё, остальной — отдельными строками внизу листа
+  const loose: string[][] = [];
+  for (const t of page.turned ?? []) {
+    const b = turnedBox(t), x = b.x + b.w / 2, y = b.y + b.h / 2;
+    const at = placed.map((p) => ({ p, cell: cellAt(p.t, x, y) })).find((v) => v.cell);
+    if (at) at.p.cells.set(at.cell!, [...(at.p.cells.get(at.cell!) ?? []), { y, size: t.run.size, runs: [t.run] }]);
+    else loose.push([t.run.text]);
+  }
   const items = [
     ...flow.map((r) => ({ top: r.y - r.size, r })),
     ...placed.map((p) => ({ top: p.t.ys[0], p })),
@@ -163,11 +171,11 @@ export function sheetRows(page: PageLayout) {
       rows.push(out);
     }
   }
-  return { rows, merges };
+  return { rows: [...rows, ...loose], merges };
 }
 
 // ---------- Word ----------
-const NS = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"`;
+const NS = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"`;
 
 function runXml(r: Run, text: string, fix: number) {
   const f = esc(r.font);
@@ -180,6 +188,23 @@ function drawingXml(p: Picture, rid: string, id: number, z: number) {
   const cx = emu(p.w), cy = emu(p.h);
   const name = p.graphics ? "Линии и заливки" : `Рисунок ${id}`;
   return `<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="${z}" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>${emu(p.x)}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>${emu(p.y)}</wp:posOffset></wp:positionV><wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="${id}" name="${name}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${id}" name="${name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>`;
+}
+
+/** Где лежит повёрнутая строка: рамка до поворота (Word и CSS крутят её вокруг середины). */
+function turnedBox(t: Turned) {
+  const a = (t.angle * Math.PI) / 180, h = t.run.size * 1.2, up = h * BASE;
+  const w = t.width + t.run.size * 0.3; // запас: на долю пункта шире — и Word перенёс бы строку
+  // середина рамки: полстроки вдоль и вверх от линии букв до середины высоты
+  const cx = t.x + Math.cos(a) * (w / 2) + Math.sin(a) * (up - h / 2), cy = t.y + Math.sin(a) * (w / 2) - Math.cos(a) * (up - h / 2);
+  return { x: cx - w / 2, y: cy - h / 2, w, h };
+}
+
+/** Повёрнутый текст — надпись Word (её можно править) на своём месте, под остальным текстом. */
+function turnedXml(t: Turned, id: number, z: number) {
+  const b = turnedBox(t), cx = emu(b.w), cy = emu(b.h);
+  const rot = Math.round((((t.angle % 360) + 360) % 360) * 60000);
+  const text = `<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="${tw(b.h)}" w:lineRule="exact"/></w:pPr>${runXml(t.run, t.run.text, widthFix(t.run).letter)}</w:p>`;
+  return `<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="${z}" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>${emu(b.x)}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>${emu(b.y)}</wp:posOffset></wp:positionV><wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="${id}" name="Надпись ${id}"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm rot="${rot}"><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></wps:spPr><wps:txbx><w:txbxContent>${text}</w:txbxContent></wps:txbx><wps:bodyPr rot="0" vert="horz" wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t"><a:noAutofit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>`;
 }
 
 const sectXml = (p: PageLayout) =>
@@ -195,7 +220,7 @@ export function toDocxLayout(pages: PageLayout[]) {
         const rid = `rIdImg${media.length + 1}`;
         media.push({ name: `image${media.length + 1}.${p.type === "jpeg" ? "jpg" : "png"}`, data: p.data, rid });
         return drawingXml(p, rid, ++drawId, z++);
-      }).join("");
+      }).join("") + (page.turned ?? []).map((t) => turnedXml(t, ++drawId, z++)).join("");
     // isPara: таблицу нельзя ставить первой (к первому абзацу привязаны рисунки) и последней (в последнем абзаце — размер листа)
     const paras: { xml: string; isPara: boolean }[] = [];
     let cursor = 0; // где по высоте (пт от верха листа) кончается уже выложенный текст
@@ -251,7 +276,7 @@ export function toDocxLayout(pages: PageLayout[]) {
     if (pi < pages.length - 1) paras[paras.length - 1].xml = paras[paras.length - 1].xml.replace(/<\/w:pPr>(?![\s\S]*<\/w:pPr>)/, `${sectXml(page)}</w:pPr>`);
     return paras.map((p) => p.xml).join("");
   }).join("");
-  const last = pages.at(-1) ?? { width: 595.3, height: 841.9, rows: [], pictures: [], tables: [] };
+  const last = pages.at(-1) ?? { width: 595.3, height: 841.9, rows: [], pictures: [], tables: [], turned: [] };
 
   const R = `xmlns="http://schemas.openxmlformats.org/package/2006/relationships"`;
   const OD = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -286,11 +311,15 @@ export function toHtmlLayout(pages: PageLayout[], title: string) {
       return `<span style="${style}">${esc(run.text)}</span>`;
     }))).join("\n");
     // линии таблиц в слой графики не попали — рисуем их здесь
-    const lines = (page.tables ?? []).flatMap((t) => t.segs.map((sg) => {
+    const turned = (page.turned ?? []).map((t) => {
+      const b = turnedBox(t), r = t.run, fix = widthFix(r);
+      return `<span style="left:${pt(b.x)};top:${pt(b.y)};width:${pt(b.w)};transform:rotate(${Math.round(t.angle * 100) / 100}deg);font:${r.italic ? "italic " : ""}${r.bold ? "bold " : ""}${pt(r.size)}/${pt(b.h)} '${r.font.replace(/'/g, "")}',sans-serif;color:#${r.color}${Math.abs(fix.letter) >= 0.05 ? `;letter-spacing:${pt(fix.letter)}` : ""};z-index:1">${esc(r.text)}</span>`;
+    }).join("");
+    const lines = (page.tables ?? []).flatMap((t) => t.segs.filter((sg) => sg.w > 0).map((sg) => {
       const horiz = sg.y0 === sg.y1;
       return `<i style="left:${pt(horiz ? sg.x0 : sg.x0 - sg.w / 2)};top:${pt(horiz ? sg.y0 - sg.w / 2 : sg.y0)};width:${pt(horiz ? sg.x1 - sg.x0 : sg.w)};height:${pt(horiz ? sg.w : sg.y1 - sg.y0)};background:#${t.color}"></i>`;
     })).join("");
-    return `<section class="page" aria-label="Страница ${i + 1}" style="width:${pt(page.width)};height:${pt(page.height)}">${pics}${lines}\n${text}</section>`;
+    return `<section class="page" aria-label="Страница ${i + 1}" style="width:${pt(page.width)};height:${pt(page.height)}">${pics}${lines}${turned}\n${text}</section>`;
   }).join("\n");
   return new Blob([`<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>

@@ -7,7 +7,7 @@
 import { AnnotationMode, OPS, Util, type PDFDocumentProxy, type PDFPageProxy } from "pdfjs-dist";
 import type { TextItem } from "pdfjs-dist/types/src/display/api";
 import { toBlob } from "./export";
-import { findTables, rasterSegs, vectorSegs, type Table } from "./tables";
+import { findTables, rasterSegs, ruledTables, vectorSegs, type Table } from "./tables";
 
 export type Progress = (done: number, total: number) => void;
 /** Кусок строки одним оформлением. x0, x1 — в пунктах от левого края страницы. */
@@ -18,7 +18,9 @@ export type Row = { y: number; size: number; segs: Run[][] };
 export type Picture = { x: number; y: number; w: number; h: number; data: Uint8Array; type: "png" | "jpeg"; graphics?: boolean };
 /** Таблица с цветом рамок (RRGGBB). */
 export type PageTable = Table & { color: string };
-export type PageLayout = { width: number; height: number; rows: Row[]; pictures: Picture[]; tables: PageTable[] };
+/** Повёрнутая строка: x, y — начало линии букв; angle — градусы по часовой стрелке; width — длина строки. */
+export type Turned = { x: number; y: number; angle: number; width: number; run: Run };
+export type PageLayout = { width: number; height: number; rows: Row[]; pictures: Picture[]; tables: PageTable[]; turned: Turned[] };
 
 const TEXT = new Set<number>([OPS.showText, OPS.showSpacedText, OPS.nextLineShowText, OPS.nextLineSetSpacingShowText]);
 const IMAGE = new Set<number>([OPS.paintImageXObject, OPS.paintInlineImageXObject]);
@@ -143,15 +145,19 @@ function inkRight(px: Uint8ClampedArray, w: number, h: number, x0: number, y0: n
 
 /** Цвет текста под прямоугольником: среднее по плотным точкам слоя текста. hidden — букв не видно (невидимый текст скана). */
 function sampleColor(px: Uint8ClampedArray, w: number, h: number, x0: number, y0: number, x1: number, y1: number) {
-  let r = 0, g = 0, b = 0, n = 0;
+  let r = 0, g = 0, b = 0, n = 0, top = 0;
   const X0 = Math.max(0, Math.floor(x0 * TEXT_SCALE)), X1 = Math.min(w, Math.ceil(x1 * TEXT_SCALE));
   const Y0 = Math.max(0, Math.floor(y0 * TEXT_SCALE)), Y1 = Math.min(h, Math.ceil(y1 * TEXT_SCALE));
+  for (let y = Y0; y < Y1; y++) for (let x = X0; x < X1; x++) top = Math.max(top, px[(y * w + x) * 4 + 3]);
+  if (top < 10) return { color: "000000", hidden: true };
+  const min = top >= 160 ? 160 : top * 0.85;
   for (let y = Y0; y < Y1; y++) for (let x = X0; x < X1; x++) {
     const p = (y * w + x) * 4;
-    if (px[p + 3] < 160) continue;
-    r += px[p]; g += px[p + 1]; b += px[p + 2]; n++;
+    if (px[p + 3] < min) continue;
+    // полупрозрачный текст (водяной знак) — цвет, каким он виден на белой бумаге
+    const a = top >= 160 ? 1 : px[p + 3] / 255;
+    r += px[p] * a + 255 * (1 - a); g += px[p + 1] * a + 255 * (1 - a); b += px[p + 2] * a + 255 * (1 - a); n++;
   }
-  if (!n) return { color: "000000", hidden: true };
   return { color: hex2(r / n) + hex2(g / n) + hex2(b / n), hidden: false };
 }
 
@@ -180,14 +186,16 @@ async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayo
   const textCanvas = await layer(page, TEXT_SCALE, (i, l) => !paints(l.fnArray[i], l.argsArray[i]) || (TEXT.has(l.fnArray[i]) && !inAnnot[i]));
   const tpx = textCanvas.getContext("2d")!.getImageData(0, 0, textCanvas.width, textCanvas.height).data;
   const parts: Part[] = [];
+  const turned: Turned[] = [];
   for (const it of tc.items as TextItem[]) {
     if (!("str" in it) || !it.str) continue;
     const m = Util.transform(vp.transform, it.transform);
-    if (Math.abs(m[1]) > 0.05 * Math.abs(m[0]) || m[0] <= 0) continue; // повёрнутый текст — останется только в PDF
     const size = Math.hypot(m[2], m[3]) || it.height || 10;
     const x = m[4], y = m[5];
+    // по направлению строки: в пунктах вьюпорта ширина та же, что в PDF (масштаб 1)
+    const upright = Math.abs(m[1]) <= 0.05 * Math.abs(m[0]) && m[0] > 0;
     let end = x + it.width * (m[0] / Math.hypot(it.transform[0], it.transform[1]) || 1);
-    const ink = it.str.trim() ? inkRight(tpx, textCanvas.width, textCanvas.height, x, y - size * 0.75, end, y + size * 0.15) : null;
+    const ink = upright && it.str.trim() ? inkRight(tpx, textCanvas.width, textCanvas.height, x, y - size * 0.75, end, y + size * 0.15) : null;
     if (ink !== null && ink > x) end = Math.min(end, ink + size * 0.05);
     let font = it.fontName, bold = false, italic = false;
     try {
@@ -196,6 +204,17 @@ async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayo
       ({ face: font, bold, italic } = face);
     } catch {
       font = tc.styles[it.fontName]?.fontFamily === "serif" ? "Times New Roman" : "Arial";
+    }
+    if (!upright) {
+      if (it.str.trim()) {
+        const angle = Math.atan2(m[1], m[0]);
+        const [c, s] = [Math.cos(angle), Math.sin(angle)];
+        // точки под буквами: прямоугольник вокруг повёрнутой строки
+        const xs = [0, it.width].flatMap((t) => [0, size * 0.75].map((h) => x + c * t + s * h)), ys = [0, it.width].flatMap((t) => [0, size * 0.75].map((h) => y + s * t - c * h));
+        const { color, hidden } = sampleColor(tpx, textCanvas.width, textCanvas.height, Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys));
+        if (!hidden) addTurned(turned, { x, y, angle: (angle * 180) / Math.PI, width: it.width, run: { text: it.str, font, bold, italic, size, color, x0: 0, x1: it.width } });
+      }
+      continue;
     }
     const { color, hidden } = it.str.trim() ? sampleColor(tpx, textCanvas.width, textCanvas.height, x, y - size * 0.75, end, y + size * 0.15) : { color: "000000", hidden: false };
     const part = { y, size, font, bold, italic, color, hidden };
@@ -234,13 +253,21 @@ async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayo
   // по линиям из команд страницы; у скана линии — на снимке
   let found: Table[];
   const scanColor = new Map<Table, string>();
+  let lineSegs: ReturnType<typeof rasterSegs> | null = null, linePx: Uint8ClampedArray | null = null, lineW = 0; // линии со снимка
   if (scan) {
     const sc = await layer(page, RASTER_SCALE, () => true);
     const spx = sc.getContext("2d")!.getImageData(0, 0, sc.width, sc.height).data;
-    found = findTables(rasterSegs(spx, sc.width, sc.height, RASTER_SCALE));
+    lineSegs = rasterSegs(spx, sc.width, sc.height, RASTER_SCALE);
+    [linePx, lineW] = [spx, sc.width];
+    found = findTables(lineSegs);
     for (const t of found) scanColor.set(t, segColor(spx, sc.width, t, RASTER_SCALE));
     sc.width = sc.height = 0;
   } else found = vectorTables;
+  // таблицы без вертикалей: только горизонтальные линии, столбцы — по пустым промежуткам в тексте
+  const inFound = (s: { x0: number; y0: number }) => found.some((t) => s.x0 >= t.xs[0] - 3 && s.x0 <= t.xs.at(-1)! + 3 && s.y0 >= t.ys[0] - 3 && s.y0 <= t.ys.at(-1)! + 3);
+  const ruled = ruledTables((lineSegs ?? vectorSegs(ol, vp.transform)).filter((s) => !inFound(s)), parts.filter((p) => p.str.trim()));
+  for (const t of ruled) if (lineSegs) scanColor.set(t, segColor(linePx!, lineW, t, RASTER_SCALE));
+  found = [...found, ...ruled];
   const tableOps = new Set(found.flatMap((t) => [...t.ops]));
 
   // ---------- картинки ----------
@@ -265,7 +292,7 @@ async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayo
   page.cleanup();
   // вертикаль таблицы между кусками — это разные ячейки: куски не склеиваем
   const wall = (x0: number, x1: number, y: number) => wallIn(found, x0, x1, y);
-  return { width: vp.width, height: vp.height, rows: rows(parts, wall), pictures: pics, tables };
+  return { width: vp.width, height: vp.height, rows: rows(parts, wall), pictures: pics, tables, turned };
 }
 
 /** Цвет рамок таблицы: средний по середине её линий на отрисовке только этих линий. */
@@ -279,7 +306,7 @@ async function lineColor(page: PDFPageProxy, t: Table) {
 /** Средний цвет по середине линий таблицы (самые тёмные точки поперёк линии). */
 function segColor(px: Uint8ClampedArray, w: number, t: Table, scale: number) {
   let r = 0, gg = 0, b = 0, n = 0;
-  for (const s of t.segs) {
+  for (const s of t.segs.filter((v) => v.w > 0)) {
     const x = Math.round(((s.x0 + s.x1) / 2) * scale), y = Math.round(((s.y0 + s.y1) / 2) * scale);
     let best = -1;
     for (let d = -2; d <= 2; d++) {
@@ -325,6 +352,21 @@ function scanSizes(parts: Part[], hscale: number[] | null) {
     });
   });
   for (const p of parts) if (p.hidden) p.color = "000000";
+}
+
+/** Повёрнутый кусок — к строке, которую он продолжает (тот же угол, та же линия), или новой строкой. */
+function addTurned(list: Turned[], t: Turned) {
+  const a = (t.angle * Math.PI) / 180, size = t.run.size;
+  const prev = list.find((p) => {
+    if (Math.abs(p.angle - t.angle) > 1 || Math.abs(p.run.size - size) > size * 0.1 || p.run.font !== t.run.font || p.run.bold !== t.run.bold || p.run.italic !== t.run.italic) return false;
+    const dx = t.x - p.x, dy = t.y - p.y;
+    const gap = dx * Math.cos(a) + dy * Math.sin(a) - p.width;
+    return Math.abs(dy * Math.cos(a) - dx * Math.sin(a)) < size * 0.3 && gap > -size * 0.3 && gap < size;
+  });
+  if (!prev) { list.push(t); return; }
+  const along = (t.x - prev.x) * Math.cos(a) + (t.y - prev.y) * Math.sin(a);
+  prev.run.text += (along - prev.width > size * 0.15 && !/\s$/.test(prev.run.text) ? " " : "") + t.run.text;
+  prev.width = prev.run.x1 = along + t.width;
 }
 
 /** Куски текста → строки (по линии букв) → части строки (по большим промежуткам) → куски одного оформления. */
@@ -383,4 +425,4 @@ export async function readLayout(doc: PDFDocumentProxy, pages: number[], onProgr
   return out;
 }
 
-export const layoutHasContent = (pages: PageLayout[]) => pages.some((p) => p.rows.length || p.pictures.length);
+export const layoutHasContent = (pages: PageLayout[]) => pages.some((p) => p.rows.length || p.pictures.length || p.turned.length);

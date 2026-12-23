@@ -31,7 +31,8 @@ The interface and documentation are in Russian. The app was built for an office 
 - **Self-check:** the app verifies its own file against a fingerprint sealed at build time, in the background; if the file was modified, document access is blocked.
 - **Saving:** autosave, previous versions for 14 days, and crash recovery.
 - **Export to 12 formats:** Word and HTML with the original layout (fonts, colours, every image separately, real tables), OpenDocument, RTF, Markdown, TXT, Excel, CSV, PNG, JPG, WebP and multi-page TIFF.
-- **Digital signatures:** who signed and when, and whether the document changed afterwards (RSA, ECDSA).
+- **Digital signatures:** who signed and when, and whether the document changed afterwards (RSA, ECDSA; GOST if a crypto provider is installed).
+- **Intranet site:** `docker build -t lumen-pdf . && docker run -p 8080:8080 lumen-pdf`; documents never leave the browser.
 - **Also:** Word and Excel to PDF (using the installed Office or LibreOffice), form filling from an Excel sheet, search across PDFs in a folder, tabs in separate windows, group policies, version comparison, compression, batch processing and a custom print dialog.
 
 ## Install

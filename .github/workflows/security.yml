@@ -1,0 +1,37 @@
+# Известные уязвимости в библиотеках: раз в неделю и при изменении зависимостей. pdf.js разбирает чужие файлы,
+# поэтому его исправления безопасности ставим сразу. Что делать, если проверка покраснела, — CONTRIBUTING.md.
+name: Security
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  push:
+    paths: ["package-lock.json", "**/Cargo.lock", ".github/workflows/security.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Библиотеки программы (npm)
+        run: npm audit --omit=dev
+      - name: Инструменты сборки и тестов (npm)
+        run: npm audit --audit-level=high
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Оболочка (Rust)
+        if: always()
+        run: cargo audit --file src-tauri/Cargo.lock
+      - name: Установщик (Rust)
+        if: always()
+        run: cargo audit --file installer/Cargo.lock
+      - name: Свежая версия pdf.js
+        if: always()
+        run: echo "стоит $(node -p "require('./package.json').dependencies['pdfjs-dist']"), вышла $(npm view pdfjs-dist version)" >> "$GITHUB_STEP_SUMMARY"

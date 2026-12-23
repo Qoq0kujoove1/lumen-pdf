@@ -221,6 +221,90 @@ export function findTables(all: Seg[]): Table[] {
   return out;
 }
 
+type Txt = { x: number; end: number; y: number; size: number; str: string };
+
+/**
+ * Таблицы, где есть только горизонтальные линии: три и больше линии одной ширины друг под другом. Столбцы —
+ * по промежуткам, которые пусты почти во всех строках (заголовок над двумя столбцами допускаем — он станет
+ * объединённой ячейкой). Строки — по линиям, а между ними — по строкам текста, где заполнен первый столбец.
+ * Обычный текст между линиями таблицей не считаем: нужны короткие ячейки и хотя бы две строки со столбцами.
+ */
+export function ruledTables(segs: Seg[], text: Txt[]): Table[] {
+  const H = merge(segs.filter((s) => s.y0 === s.y1), true).sort((a, b) => a.y0 - b.y0) as (Seg & { ops: number[] })[];
+  const out: Table[] = [];
+  const used = new Set<Seg>();
+  for (const first of H) {
+    if (used.has(first)) continue;
+    const group = [first];
+    for (const h of H) if (h.y0 > group.at(-1)!.y0 + 6 && Math.abs(h.x0 - first.x0) < 4 && Math.abs(h.x1 - first.x1) < 4) group.push(h);
+    if (group.length < 3 || first.x1 - first.x0 < 100) continue;
+    const y0 = first.y0, y1 = group.at(-1)!.y0;
+    const inside = text.filter((t) => t.y > y0 && t.y < y1 + 1 && t.end > first.x0 - 3 && t.x < first.x1 + 3);
+    // строки текста
+    const lines: { y: number; size: number; items: Txt[] }[] = [];
+    for (const t of [...inside].sort((a, b) => a.y - b.y)) {
+      const l = lines.at(-1);
+      if (l && t.y - l.y < t.size * 0.5) l.items.push(t); else lines.push({ y: t.y, size: t.size, items: [t] });
+    }
+    if (lines.length < 2) continue;
+    const size = lines.map((l) => l.size).sort((a, b) => a - b)[lines.length >> 1];
+    // промежутки: точки, которые закрывает не больше одной строки (или пятой части)
+    const X0 = Math.min(first.x0, ...inside.map((t) => t.x)), X1 = Math.max(first.x1, ...inside.map((t) => t.end));
+    const n = Math.ceil(X1 - X0) + 1;
+    const cover = new Uint16Array(n);
+    for (const l of lines) {
+      const hit = new Uint8Array(n);
+      for (const t of l.items) for (let i = Math.max(0, Math.floor(t.x - X0)); i < Math.min(n, Math.ceil(t.end - X0)); i++) hit[i] = 1;
+      for (let i = 0; i < n; i++) cover[i] += hit[i];
+    }
+    const allowed = lines.length >= 4 ? Math.max(1, Math.floor(lines.length * 0.2)) : 0;
+    const walls: number[] = [];
+    for (let i = 0; i < n; ) {
+      if (cover[i] > allowed) { i++; continue; }
+      const a = i;
+      while (i < n && cover[i] <= allowed) i++;
+      if (a > 0 && i < n && i - a >= size * 0.9) walls.push(X0 + (a + i) / 2);
+    }
+    if (!walls.length) continue;
+    const xs = [X0, ...walls, X1];
+    const col = (x: number) => walls.filter((w) => w < x).length;
+    const filled = lines.filter((l) => new Set(l.items.map((t) => col(t.x + 0.5))).size >= 2);
+    const cellText = lines.flatMap((l) => xs.slice(1).map((_, c) => l.items.filter((t) => col(t.x + 0.5) === c).reduce((s, t) => s + t.str.length, 0))).filter(Boolean);
+    const avg = cellText.reduce((s, v) => s + v, 0) / cellText.length;
+    if (filled.length < 2 || filled.length < lines.length * 0.5 || avg > 45) continue; // колонки прозы — не таблица
+
+    // границы строк: линии и середины между строками текста, где новая строка начинается с первого столбца
+    const real = levels(group.map((h) => h.y0));
+    const ys = [...real];
+    lines.forEach((l, i) => {
+      const prev = lines[i - 1];
+      if (!prev || !l.items.some((t) => col(t.x + 0.5) === 0)) return;
+      if (real.some((y) => y > prev.y && y < l.y)) return; // между ними уже есть линия
+      ys.push((prev.y + l.y - l.size * 0.7) / 2);
+    });
+    ys.sort((a, b) => a - b);
+    const ruleAt = (y: number) => group.find((h) => Math.abs(h.y0 - y) <= TOL)?.w ?? 0;
+    const virt: Seg[] = [];
+    const rows: Cell[][] = [];
+    for (let r = 0; r < ys.length - 1; r++) {
+      const items = inside.filter((t) => t.y > ys[r] && t.y <= ys[r + 1] + 0.5);
+      const row: Cell[] = [];
+      for (let c = 0; c < xs.length - 1; ) {
+        let span = 1;
+        // текст переходит через границу столбцов — ячейка объединена
+        while (c + span < xs.length - 1 && items.some((t) => t.x < xs[c + span] - 1 && t.end > xs[c + span] + 1)) span++;
+        if (c + span < xs.length - 1) virt.push({ x0: xs[c + span], x1: xs[c + span], y0: ys[r], y1: ys[r + 1], w: 0 });
+        row.push({ r, c, span, vmerge: null, top: ruleAt(ys[r]), bottom: ruleAt(ys[r + 1]), left: 0, right: 0 });
+        c += span;
+      }
+      rows.push(row);
+    }
+    for (const h of group) used.add(h);
+    out.push({ xs, ys, rows, segs: [...group, ...virt], ops: new Set(group.flatMap((h) => h.ops)) });
+  }
+  return out;
+}
+
 /** Ячейка таблицы, куда попадает точка (по левому краю ячейки с учётом объединения); null — вне таблицы. */
 export function cellAt(t: Table, x: number, y: number): Cell | null {
   if (x < t.xs[0] || x > t.xs.at(-1)! || y < t.ys[0] || y > t.ys.at(-1)!) return null;

@@ -1,0 +1,12 @@
+*
+!package.json
+!package-lock.json
+!index.html
+!vite.config.ts
+!tsconfig.json
+!scripts/copy-assets.mjs
+!public
+public/ocr
+public/pdfjs
+!src
+!docker/nginx.conf

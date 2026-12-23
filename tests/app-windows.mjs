@@ -1,5 +1,6 @@
-// Функции 0.5.0 в настоящей программе (Windows): вкладка в отдельное окно (правка не теряется и пишется в файл),
-// файл извне открывается только в одном окне, политики IT закрывают настройки.
+// Функции 0.5.0 и 0.6.0 в настоящей программе (Windows): вкладка в отдельное окно (правка не теряется и пишется в файл),
+// файл извне открывается только в одном окне, политики IT закрывают настройки,
+// подпись проверяет Windows.
 // Запуск: node tests/app-windows.mjs ["путь к Lumen PDF.exe"]. Открытую программу тест закрывает — сохраните документы.
 import puppeteer from "puppeteer-core";
 import { execFileSync, spawn } from "node:child_process";
@@ -76,6 +77,25 @@ try {
   await step("обновление не закрывает другие окна", async () => {
     const err = await main.evaluate(() => window.__TAURI_INTERNALS__.invoke("update_install").then(() => "", String));
     assert.match(err, /закройте остальные окна/);
+  });
+
+  await step("электронную подпись проверяет Windows", async () => {
+    const pdf = readFileSync(join(root, "tests/fixtures/signed.pdf"));
+    const [a, b2, c, d] = pdf.toString("latin1").match(/ByteRange \[ ?(\d+) (\d+) (\d+) (\d+)/).slice(1).map(Number);
+    let sig = Buffer.from(pdf.subarray(b2 + 1, c - 1).toString("latin1"), "hex");
+    sig = sig.subarray(0, 4 + sig.readUInt16BE(2));
+    const ask = (data) => main.evaluate(async (s, x) => {
+      const raw = (t) => Uint8Array.from(atob(t), (ch) => ch.charCodeAt(0));
+      const [sg, dt] = [raw(s), raw(x)], body = new Uint8Array(4 + sg.length + dt.length);
+      new DataView(body.buffer).setUint32(0, sg.length, true);
+      body.set(sg, 4); body.set(dt, 4 + sg.length);
+      return window.__TAURI_INTERNALS__.invoke("verify_signature", body, { headers: { "x-time": "" } });
+    }, sig.toString("base64"), data.toString("base64"));
+    const data = Buffer.concat([pdf.subarray(a, a + b2), pdf.subarray(c, c + d)]);
+    const good = await ask(data);
+    assert.deepEqual([good.signature, good.trust], ["ok", "untrusted_root"]);
+    data[300] ^= 1;
+    assert.equal((await ask(data)).signature, "bad");
   });
 
   await step("политики: заданное администратором закрыто от правки", async () => {

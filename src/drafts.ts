@@ -3,6 +3,7 @@
 // удаление с --remove-data). Каждая запущенная копия программы отмечается раз в 10 с; черновики копии,
 // которая давно не отмечалась, при следующем запуске предлагаем восстановить.
 
+import { uid } from "./platform";
 import { canProtect, protect, unprotect } from "./secure";
 
 // байты — ArrayBuffer, не Blob: движок Safari (окно программы на Mac) не умеет класть Blob в IndexedDB;
@@ -14,7 +15,7 @@ export async function draftBytes(d: Draft) {
   return d.enc ? unprotect(raw) : raw;
 }
 
-export const session = crypto.randomUUID();
+export const session = uid();
 const ALIVE = "as-pdf.alive";
 const STALE = 30_000;
 

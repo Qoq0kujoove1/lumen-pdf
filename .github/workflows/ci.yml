@@ -53,3 +53,17 @@ jobs:
         with:
           name: shots
           path: tests/shots/
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t lumen-pdf .
+      - name: Образ отдаёт программу
+        run: |
+          docker run -d --name lumen -p 8080:8080 --read-only --tmpfs /tmp lumen-pdf
+          for i in $(seq 1 20); do curl -sf http://localhost:8080/healthz && break; sleep 1; done
+          curl -sf http://localhost:8080/ | grep -q "Lumen PDF"
+          curl -sfI http://localhost:8080/pdfjs/wasm/openjpeg.wasm | grep -qi "application/wasm"
+          curl -sfI http://localhost:8080/ocr/rus.traineddata.gz > /dev/null
+          ! docker logs lumen 2>&1 | grep -iE "\[(warn|error|emerg)\]"

@@ -38,7 +38,7 @@ import { zip } from "./zip";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { adoptDraft, draftBytes, dropDraft, dropSessionDrafts, orphanDrafts, putDraft } from "./drafts";
-import { convertOffice, folderPdfs, openWindow, policies, readFileRef, takeHandoff, type Policies } from "./platform";
+import { convertOffice, folderPdfs, openWindow, policies, readFileRef, takeHandoff, uid, verifySignature, type Policies } from "./platform";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { baseName, clearBackups, clearRecent, desktop, fileVersions, initialFiles, isImage, isPdf, openBackups, openPdfDialog, openPdfsDialog, openRecent, openUrl, pickFolder, readBytes, readRefs, readVersion, recentFiles, saveFile, saveNear, type VersionItem } from "./platform";
 
@@ -343,7 +343,7 @@ async function activate(tab: Tab) {
 }
 
 /** Открывает документ в новой вкладке. Тот же файл с диска уже открыт — просто переходим к нему. */
-async function openInTab(bytes: Uint8Array, name: string, id?: number, isDirty = false, draft: string = crypto.randomUUID()) {
+async function openInTab(bytes: Uint8Array, name: string, id?: number, isDirty = false, draft: string = uid()) {
   const same = id !== undefined && tabs.find((t) => (t === active ? fileId : t.fileId) === id);
   if (same) return activate(same);
   await swap(1, async () => {
@@ -435,13 +435,18 @@ function renderTabs() {
 function fitTabs() {
   const list = $("tabList");
   const extra = [$("tabPrev"), $("tabNext"), $("tabAllWrap")];
+  const scroll = list.scrollLeft;
   for (const el of extra) el.hidden = true; // место меряем без них
   const over = list.scrollWidth > list.clientWidth + 1;
   for (const el of extra) el.hidden = !over;
+  list.scrollLeft = scroll; // без кнопок полоса шире, и браузер поджимал прокрутку: крайняя вкладка уходила за край
   $("tabAll").textContent = `Все: ${tabs.length}`;
   if (!over) $("tabAllMenu").hidden = true;
 }
-new ResizeObserver(fitTabs).observe($("tabbar"));
+new ResizeObserver(() => {
+  fitTabs();
+  $("tabList").querySelector(".tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}).observe($("tabbar"));
 $("tabPrev").addEventListener("click", () => cycleTab(-1));
 $("tabNext").addEventListener("click", () => cycleTab(1));
 $("tabAll").addEventListener("click", (e) => {
@@ -2432,13 +2437,13 @@ async function checkSigsLater(d: PDFDocumentProxy) {
   const bytes = loadedBytes;
   const sc = await import("./sigcheck");
   if (!sc.mayHaveSignature(bytes)) return;
-  const res = await sc.checkSignatures(bytes).catch(() => [] as SigCheck[]);
+  const res = await sc.checkSignatures(bytes, verifySignature).catch(() => [] as SigCheck[]);
   if (doc !== d || !res.length) return;
   sigResults = res;
   const bad = res.some((r) => r.integrity === "bad" || r.signature === "bad" || r.error);
   const who = [...new Set(res.map((r) => r.signer).filter(Boolean))].join(", ");
   $("sigBannerText").innerHTML = bad ? "<b>Подпись не сходится:</b> документ изменён после подписи или подпись повреждена"
-    : res.every((r) => r.gost) ? `<b>Документ подписан по ГОСТ</b>${who ? ` · ${esc(who)}` : ""}`
+    : res.every((r) => r.gost && r.signature !== "ok") ? `<b>Документ подписан по ГОСТ</b>${who ? ` · ${esc(who)}` : ""}`
     : `<b>Документ подписан</b>${who ? ` · ${esc(who)}` : ""}`;
   $("sigBanner").classList.toggle("bad", bad);
   $("sigBanner").hidden = false;
@@ -2448,19 +2453,23 @@ async function showSignatures(fromMenu = false) {
   if (!doc) return;
   if (!sigResults && fromMenu) {
     busy("Проверяю подписи…");
-    try { sigResults = await (await import("./sigcheck")).checkSignatures(loadedBytes); } catch { sigResults = []; } finally { busy(null); }
+    try { sigResults = await (await import("./sigcheck")).checkSignatures(loadedBytes, verifySignature); } catch { sigResults = []; } finally { busy(null); }
   }
   if (!sigResults?.length) return toast("В документе нет электронных подписей");
   $("sigList").innerHTML = sigResults.map((r) => {
     const v: [string, string][] = [];
     if (r.error) v.push(["bad", `Подпись повреждена: ${r.error}`]);
-    else if (r.gost) v.push(["warn", "Подпись по ГОСТ: проверить её может только программа электронной подписи (КриптоПро). Подписант и время — из самой подписи."]);
+    else if (r.gost && r.signature === "unknown") v.push(["warn", "Подпись по ГОСТ: для проверки на компьютере нужен криптопровайдер (КриптоПро CSP, ViPNet CSP). Подписант и время — из самой подписи."]);
     else if (r.integrity === "bad") v.push(["bad", "Документ изменён после подписи — подписанное содержимое не совпадает"]);
     else if (r.signature === "bad") v.push(["bad", "Подпись не сходится с сертификатом подписанта"]);
     else if (r.integrity === "ok" && r.signature === "ok") v.push(["ok", "Документ не изменён после подписи, подпись верна"]);
-    else v.push(["warn", `Проверить не удалось (${r.algorithm || "неизвестный алгоритм"})`]);
+    else v.push(["warn", crypto.subtle ? `Проверить не удалось (${r.algorithm || "неизвестный алгоритм"})` : "Проверить не удалось: сайт открыт не по https, и браузер не даёт проверять подписи"]);
     if (!r.error && !r.wholeFile) v.push(["warn", "После подписи в файл вносились изменения: пометки, поля или ещё подписи. Подписанная часть — до них."]);
     if (r.certValid === false) v.push(["warn", "Сертификат не действовал в момент подписи"]);
+    if (r.trust === "trusted") v.push(["ok", `Сертификату доверяет этот компьютер${r.revocationUnknown ? " (отзыв не проверен: нет списка отзыва)" : ""}`]);
+    if (r.trust === "revoked") v.push(["bad", "Сертификат отозван удостоверяющим центром"]);
+    if (r.trust === "bad") v.push(["bad", "Сертификат не проходит проверку Windows"]);
+    if (r.trust === "partial" || (r.trust === "untrusted_root" && !r.selfSigned)) v.push(["warn", "Удостоверяющий центр не известен этому компьютеру: его сертификат не установлен"]);
     if (r.selfSigned) v.push(["warn", "Сертификат самоподписанный: подписант выпустил его сам, удостоверяющий центр его не заверял"]);
     const who = [r.org, r.email].filter(Boolean).join(" · ");
     const extra = [r.reason && `Причина: ${r.reason}`, r.location && `Место: ${r.location}`, r.issuer && `Сертификат выдал: ${r.issuer}`, r.timestamp && "Есть метка времени"].filter(Boolean).join(" · ");
