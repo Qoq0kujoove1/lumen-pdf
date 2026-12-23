@@ -37,7 +37,12 @@ await page.evaluateOnNewDocument(() => {
 });
 
 // ONLY=часть_названия node tests/e2e.mjs — только подходящие шаги (каждый шаг сам открывает свой файл)
+// PART=2/3 — вторая треть шагов: три запуска рядом заканчивают втрое быстрее
+const [part, parts] = (process.env.PART || "1/1").split("/").map(Number);
+const STEPS = readFileSync(fileURLToPath(import.meta.url), "utf8").match(/^ {2}await step\(/gm).length;
+let stepNo = 0;
 const step = async (name, fn) => {
+  if (Math.floor((stepNo++ * parts) / STEPS) !== part - 1) return;
   if (process.env.ONLY && !name.includes(process.env.ONLY)) return;
   process.stdout.write(`• ${name} … `);
   await fn();
@@ -256,6 +261,7 @@ try {
   });
 
   await step("экспорт: 12 форматов", async () => {
+    await open("ru-text.pdf");
     const dir = `${SHOTS}/export`;
     mkdirSync(dir, { recursive: true });
     const exportAs = async (id, pages = "all") => {
@@ -412,6 +418,7 @@ try {
   });
 
   await step("распознавание в фоне: результат попадает в свою вкладку", async () => {
+    await open("ru-text.pdf"); // вторая вкладка, на которую уйдём
     const input = await page.$("#fileInput");
     await input.evaluate((e) => (e.value = ""));
     await input.uploadFile(fx("scan.pdf")); // open() ждёт текстовый слой, а у скана его нет
@@ -420,7 +427,7 @@ try {
     await page.click("#ocrBtn");
     await page.waitForSelector("#ocrPill:not([hidden])", { timeout: 10000 });
     // уходим на другую вкладку, пока идёт распознавание
-    await page.click("#tabList .tab:first-child");
+    await page.click(`#tabList .tab:nth-child(${tabsBefore - 1})`);
     await page.waitForFunction(() => document.getElementById("docTitle").textContent !== "scan.pdf" && document.getElementById("busy").hidden, { timeout: 15000 });
     await page.waitForFunction(() => document.getElementById("ocrPill").hidden, { timeout: 180000 });
     await page.waitForFunction(() => /Текст распознан в «scan\.pdf»/.test(document.getElementById("toast").textContent), { timeout: 5000 });
@@ -998,6 +1005,49 @@ try {
       return fonts.keys().map((k) => String(fonts.lookup(k).get(kit.PDFName.of("BaseFont")))).join(" ");
     }, Array.from(s.bytes), tb);
     assert.match(base, /TimesNewRoman.*Bold/, base);
+  });
+
+  await step("Word и ODT «удобно править»: абзацы, списки, колонтитулы, сноска, ссылка", async () => {
+    await open("office-contract.pdf");
+    const exportAs = async (id, mode) => {
+      await page.keyboard.down("Control"); await page.keyboard.press("e"); await page.keyboard.up("Control");
+      await page.waitForSelector("#exportDlg[open]");
+      await page.click(`.fmt[data-v="${id}"]`);
+      await page.click(`#exportMode [data-v="${mode}"]`);
+      await page.click('#exportPages [data-v="all"]');
+      await shot(`41-export-${mode}`);
+      await page.click("#exportGo");
+      const f = await saved();
+      writeFileSync(`${SHOTS}/contract-${mode}.${id}`, f.bytes);
+      return new TextDecoder().decode(f.bytes); // архив без сжатия — разметка видна прямо в файле
+    };
+    const edit = await exportAs("docx", "edit");
+    for (const re of [/<w:numPr>/, /<w:footnoteReference /, /<w:hyperlink /, /PAGE/, /<w:tbl>/, /w:headerReference/, /w:val="Heading1"|w:styleId="Heading1"/]) assert.match(edit, re, `нет ${re}`);
+    const exact = await exportAs("docx", "exact");
+    assert.doesNotMatch(exact, /<w:numPr>/);
+    assert.match(exact, /<w:hyperlink /);
+    const odt = await exportAs("odt", "edit");
+    for (const re of [/<text:list[ >]/, /<text:note /, /<text:page-number/, /<table:table /, /xlink:href="https?:/]) assert.match(odt, re, `нет ${re}`);
+    assert.match(await exportAs("odt", "exact"), /<table:table /);
+  });
+
+  await step("таблица совсем без линий: в Word и Excel — по ячейкам", async () => {
+    const doc = await PDFDocument.create(), p = doc.addPage([595, 842]), font = await doc.embedFont("Helvetica");
+    const rows = [["Item", "Qty", "Price"], ["Paper A4", "10", "1200"], ["Pencils", "25", "300"], ["Folders", "4", "980"], ["Staples", "7", "150"]];
+    p.drawText("Price list for the office", { x: 60, y: 780, size: 16, font });
+    rows.forEach((r, i) => r.forEach((t, c) => p.drawText(t, { x: [60, 260, 400][c], y: 740 - i * 20, size: 11, font })));
+    const cells = await page.evaluate(async (b) => {
+      const { layoutOf } = await import("/tests/kit.ts");
+      return (await layoutOf(Uint8Array.from(b)))[0].tables.map((t) => [t.ys.length - 1, t.xs.length - 1]);
+    }, Array.from(await doc.save()));
+    assert.deepEqual(cells, [[5, 3]]);
+  });
+
+  await step("криво положенный скан: выравнивание, таблица целиком, экспорт ровный", async () => {
+    const r = await page.evaluate(async (t) => (await import("/tests/kit.ts")).ocrScore(Uint8Array.from(atob(t), (c) => c.charCodeAt(0)), 3.5), readFileSync(fx("tables.pdf")).toString("base64"));
+    assert.ok(r.lost.length <= 4, `потеряно: ${r.lost.join(" ")}`);
+    assert.deepEqual(r.tables, [[5, 5], [2, 2]]);
+    assert.equal(r.turned, 0);
   });
 
   await step("таблицы: в Word — таблица с объединёнными ячейками, в Excel — ячейка в ячейку", async () => {

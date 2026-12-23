@@ -6,7 +6,7 @@ import { OPS, Util } from "pdfjs-dist";
 
 /** Отрезок линии: горизонтальный (y0 = y1) или вертикальный (x0 = x1); w — толщина; op — команда страницы. */
 export type Seg = { x0: number; y0: number; x1: number; y1: number; w: number; op?: number };
-export type Cell = { r: number; c: number; span: number; vmerge: "restart" | "continue" | null; top: number; left: number; bottom: number; right: number };
+export type Cell = { r: number; c: number; span: number; vmerge: "restart" | "continue" | null; top: number; left: number; bottom: number; right: number; fill?: string };
 /** Таблица: границы столбцов xs и строк ys, ячейки построчно (закрытые объединением слева не входят). */
 export type Table = { xs: number[]; ys: number[]; rows: Cell[][]; segs: Seg[]; ops: Set<number> };
 
@@ -17,11 +17,12 @@ const STROKE = new Set<number>([OPS.stroke, OPS.closeStroke, OPS.fillStroke, OPS
 const FILL = new Set<number>([OPS.fill, OPS.eoFill]);
 const THIN = 3; // тоньше — линия, а не заливка
 const MIN_LEN = 6;
+const MAX_BITS = 8000; // чертёж из тысяч штрихов: мелкие кусочки не собираем
 
 /** Отрезки линий из команд страницы. vt — преобразование страницы в пункты экрана (viewport с масштабом 1). */
 export function vectorSegs(ol: OpList, vt: M): Seg[] {
   const out: Seg[] = [];
-  let ctm: M = [1, 0, 0, 1, 0, 0], lw = 1;
+  let ctm: M = [1, 0, 0, 1, 0, 0], lw = 1, bits = 0;
   const stack: [M, number][] = [];
   for (let i = 0; i < ol.fnArray.length; i++) {
     const fn = ol.fnArray[i], a = ol.argsArray[i] as unknown[] | null;
@@ -51,8 +52,12 @@ export function vectorSegs(ol: OpList, vt: M): Seg[] {
           const r = rectOf(pts);
           if (!r) continue;
           const [x0, y0, x1, y1] = r;
-          if (y1 - y0 <= THIN && x1 - x0 >= MIN_LEN) out.push({ x0, x1, y0: (y0 + y1) / 2, y1: (y0 + y1) / 2, w: Math.max(0.3, y1 - y0), op: i });
-          else if (x1 - x0 <= THIN && y1 - y0 >= MIN_LEN) out.push({ y0, y1, x0: (x0 + x1) / 2, x1: (x0 + x1) / 2, w: Math.max(0.3, x1 - x0), op: i });
+          // Word собирает рамку из кусочков (уголок 0,7 пт, отрезок 3 пт…): берём и их, склеит merge, а
+          // оставшиеся короткими отбросит long
+          const bit = Math.max(x1 - x0, y1 - y0) < MIN_LEN;
+          if (bit && (Math.min(x1 - x0, y1 - y0) > 1.5 || ++bits > MAX_BITS)) continue;
+          if (y1 - y0 <= THIN && x1 - x0 >= (bit ? y1 - y0 : MIN_LEN)) out.push({ x0, x1, y0: (y0 + y1) / 2, y1: (y0 + y1) / 2, w: Math.max(0.3, y1 - y0), op: i });
+          else if (x1 - x0 <= THIN && y1 - y0 >= (bit ? x1 - x0 : MIN_LEN)) out.push({ y0, y1, x0: (x0 + x1) / 2, x1: (x0 + x1) / 2, w: Math.max(0.3, x1 - x0), op: i });
         }
       }
     }
@@ -162,6 +167,11 @@ function merge(segs: Seg[], horiz: boolean): Seg[] {
   return out;
 }
 
+const long = (s: Seg) => s.x1 - s.x0 >= MIN_LEN || s.y1 - s.y0 >= MIN_LEN;
+
+/** Горизонтали страницы, собранные из кусочков; ops — команды, которыми они нарисованы. */
+export const horizontals = (segs: Seg[]) => merge(segs.filter((s) => s.y0 === s.y1), true).filter(long) as (Seg & { ops: number[] })[];
+
 /** Значения ближе TOL — одно (среднее). */
 function levels(v: number[]) {
   const s = [...v].sort((a, b) => a - b);
@@ -176,8 +186,8 @@ function levels(v: number[]) {
 
 /** Таблицы по отрезкам линий: связные сетки хотя бы из двух ячеек. */
 export function findTables(all: Seg[]): Table[] {
-  const H = merge(all.filter((s) => s.y0 === s.y1), true);
-  const V = merge(all.filter((s) => s.x0 === s.x1), false);
+  const H = merge(all.filter((s) => s.y0 === s.y1), true).filter(long);
+  const V = merge(all.filter((s) => s.x0 === s.x1), false).filter(long);
   // горизонталь и вертикаль пересекаются (или касаются концами) — одна таблица
   const parent = [...H, ...V].map((_, i) => i);
   const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
@@ -189,7 +199,12 @@ export function findTables(all: Seg[]): Table[] {
   V.forEach((v, j) => { const g = groups.get(find(H.length + j)) ?? { h: [], v: [] }; g.v.push(v); groups.set(find(H.length + j), g); });
 
   const out: Table[] = [];
-  for (const { h, v } of groups.values()) {
+  for (const g of groups.values()) {
+    if (g.h.length < 2 || g.v.length < 2) continue;
+    // отрезок короче ячейки (черта внутри неё, стык рамки из кусков) — не граница строк и столбцов
+    const spans = (a: number, b: number, at: number[]) => at.some((x, i) => i > 0 && a <= at[i - 1] + TOL * 2 && b >= x - TOL * 2);
+    const h = g.h.filter((s) => spans(s.x0, s.x1, levels(g.v.map((t) => t.x0))));
+    const v = g.v.filter((s) => spans(s.y0, s.y1, levels(h.map((t) => t.y0))));
     if (h.length < 2 || v.length < 2) continue;
     const xs = levels(v.map((s) => s.x0)), ys = levels(h.map((s) => s.y0));
     if (xs.length < 2 || ys.length < 2 || (xs.length - 1) * (ys.length - 1) < 2) continue;
@@ -230,7 +245,7 @@ type Txt = { x: number; end: number; y: number; size: number; str: string };
  * Обычный текст между линиями таблицей не считаем: нужны короткие ячейки и хотя бы две строки со столбцами.
  */
 export function ruledTables(segs: Seg[], text: Txt[]): Table[] {
-  const H = merge(segs.filter((s) => s.y0 === s.y1), true).sort((a, b) => a.y0 - b.y0) as (Seg & { ops: number[] })[];
+  const H = merge(segs.filter((s) => s.y0 === s.y1), true).filter(long).sort((a, b) => a.y0 - b.y0) as (Seg & { ops: number[] })[];
   const out: Table[] = [];
   const used = new Set<Seg>();
   for (const first of H) {
@@ -301,6 +316,91 @@ export function ruledTables(segs: Seg[], text: Txt[]): Table[] {
     }
     for (const h of group) used.add(h);
     out.push({ xs, ys, rows, segs: [...group, ...virt], ops: new Set(group.flatMap((h) => h.ops)) });
+  }
+  return out;
+}
+
+/** С какого промежутка между словами строка распадается на части: обычный пробел, растянутый по ширине, — ещё нет. */
+export function splitGap(items: Txt[], size: number) {
+  const s = [...items].sort((a, b) => a.x - b.x);
+  const gaps = s.flatMap((t, i) => {
+    const inner = Array.from({ length: Math.min(20, t.str.trim().match(/ +/g)?.length ?? 0) }, () => size * 0.25);
+    return i && t.x - s[i - 1].end > size * 0.1 ? [t.x - s[i - 1].end, ...inner] : inner;
+  }).sort((a, b) => a - b);
+  return Math.min(size * 2, Math.max(size * 0.9, (gaps[gaps.length >> 2] ?? size) * 2.2));
+}
+
+/**
+ * Таблицы совсем без линий: строки подряд, части которых стоят друг под другом, а промежутки между столбцами
+ * пусты во всех строках. Три столбца и больше — от трёх строк, два — от четырёх и только с короткими ячейками.
+ * isProse — граница колонок обычного текста (там таблицы нет); isMark — маркер списка.
+ */
+export function freeTables(text: Txt[], isProse: (x: number) => boolean, isMark: (s: string) => boolean): Table[] {
+  type Line = { y: number; size: number; items: Txt[]; chunks: { x: number; end: number; str: string }[] };
+  const lines: Line[] = [];
+  for (const t of [...text].filter((t) => t.str.trim()).sort((a, b) => a.y - b.y)) {
+    const l = lines.at(-1);
+    if (l && t.y - l.y < Math.max(t.size, l.size) * 0.45) { l.items.push(t); l.size = Math.max(l.size, t.size); }
+    else lines.push({ y: t.y, size: t.size, items: [t], chunks: [] });
+  }
+  for (const l of lines) {
+    const cut = l.size * 0.9; // растянутые по ширине строки отсеет проверка столбцов
+    for (const t of l.items.sort((a, b) => a.x - b.x)) {
+      const c = l.chunks.at(-1);
+      if (c && t.x - c.end < cut) { c.end = Math.max(c.end, t.end); c.str += ` ${t.str}`; } else l.chunks.push({ x: t.x, end: t.end, str: t.str });
+    }
+  }
+  /** Пустые во всех строках полосы между крайними частями; min — самая узкая полоса. */
+  const free = (part: Line[], min: number) => {
+    const all = part.flatMap((l) => l.chunks).sort((a, b) => a.x - b.x);
+    const out: [number, number][] = [];
+    let end = all[0].end;
+    for (const c of all) { if (c.x - end >= min) out.push([end, c.x]); end = Math.max(end, c.end); }
+    return out;
+  };
+  const out: Table[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].chunks.length < 2) continue;
+    let j = i + 1, size = lines[i].size;
+    let gaps = free([lines[i]], size * 0.6);
+    for (; j < lines.length; j++) {
+      const l = lines[j], prev = lines[j - 1];
+      if (l.y - prev.y > Math.max(size, l.size) * 3.2 || Math.abs(l.size - size) > size * 0.35) break;
+      const next = free(lines.slice(i, j + 1), size * 0.6);
+      if (next.length < gaps.length || !next.length) break;
+      // одинокая часть левее или правее всей таблицы — уже не она
+      if (l.chunks.length === 1 && !lines.slice(i, j).some((p) => p.chunks.some((c) => c.x < l.chunks[0].end && c.end > l.chunks[0].x))) break;
+      gaps = next;
+      size = Math.max(size, l.size);
+    }
+    let part = lines.slice(i, j);
+    while (part.length && part.at(-1)!.chunks.length < 2) part = part.slice(0, -1); // хвост из одиночных строк — текст после таблицы
+    if (part.length < 3) continue;
+    gaps = free(part, size * 0.6);
+    const walls = gaps.map(([a, b]) => (a + b) / 2);
+    const cols = walls.length + 1;
+    const col = (x: number) => walls.filter((w) => w < x).length;
+    const full = part.filter((l) => l.chunks.length >= 2).length;
+    const cells = part.flatMap((l) => l.chunks.map((c) => c.str.length));
+    const avg = cells.reduce((a, b) => a + b, 0) / cells.length;
+    const firsts = part.flatMap((l) => l.chunks.filter((c) => col(c.x + 0.5) === 0).map((c) => c.str.trim()));
+    const ok = cols >= 3 ? full >= 3 && avg <= 45 : cols === 2 && full >= 4 && avg <= 30 && !walls.some(isProse) && !firsts.every(isMark);
+    if (!ok || full < part.length * 0.5) continue;
+    // строки: продолжение ячейки — тесная строка без первого столбца, если остальные строки стоят заметно реже
+    const steps = part.slice(1).map((l, k) => l.y - part[k].y);
+    const [lo, hi] = [Math.min(...steps), Math.max(...steps)];
+    const ys = [part[0].y - part[0].size];
+    part.forEach((l, k) => {
+      if (!k) return;
+      const cont = hi > lo * 1.3 && steps[k - 1] <= lo * 1.15 && l.chunks.length < cols && !l.chunks.some((c) => col(c.x + 0.5) === 0);
+      if (!cont) ys.push((part[k - 1].y + l.y - l.size * 0.7) / 2);
+    });
+    ys.push(part.at(-1)!.y + part.at(-1)!.size * 0.3);
+    const X0 = Math.min(...part.flatMap((l) => l.chunks.map((c) => c.x))), X1 = Math.max(...part.flatMap((l) => l.chunks.map((c) => c.end))) + size * 0.5;
+    const xs = [X0, ...walls, X1];
+    const rows = ys.slice(1).map((_, r) => xs.slice(1).map((_x, c): Cell => ({ r, c, span: 1, vmerge: null, top: 0, left: 0, bottom: 0, right: 0 })));
+    out.push({ xs, ys, rows, segs: walls.map((x) => ({ x0: x, x1: x, y0: ys[0], y1: ys.at(-1)!, w: 0 })), ops: new Set() });
+    i += part.length - 1;
   }
   return out;
 }

@@ -7,20 +7,27 @@
 import { AnnotationMode, OPS, Util, type PDFDocumentProxy, type PDFPageProxy } from "pdfjs-dist";
 import type { TextItem } from "pdfjs-dist/types/src/display/api";
 import { toBlob } from "./export";
-import { findTables, rasterSegs, ruledTables, vectorSegs, type Table } from "./tables";
+import { gutters } from "./columns";
+import { rotated } from "./deskew";
+import { cellAt, findTables, freeTables, horizontals, rasterSegs, ruledTables, splitGap, vectorSegs, type Table } from "./tables";
 
 export type Progress = (done: number, total: number) => void;
-/** Кусок строки одним оформлением. x0, x1 — в пунктах от левого края страницы. */
-export type Run = { text: string; font: string; bold: boolean; italic: boolean; size: number; color: string; x0: number; x1: number };
-/** Строка: y — линия букв в пунктах от верха страницы; segs — части строки, разнесённые далеко (колонки, ячейки). */
-export type Row = { y: number; size: number; segs: Run[][] };
+/** Кусок строки одним оформлением. x0, x1 — в пунктах от левого края страницы; y — его линия букв (у индексов своя);
+ *  sub — исходного шрифта на компьютере нет, взят похожий;
+ *  u, strike — подчёркнут, зачёркнут (в PDF это отдельные линии), link — адрес ссылки. */
+export type Run = { text: string; font: string; bold: boolean; italic: boolean; size: number; color: string; x0: number; x1: number; y: number; sub?: boolean; u?: boolean; strike?: boolean; link?: string };
+/** Строка: y — линия букв в пунктах от верха страницы; segs — части строки, разнесённые далеко (колонки, ячейки);
+ *  mark — маркер или номер пункта списка перед текстом. */
+export type Row = { y: number; size: number; segs: Run[][]; mark?: Run };
 /** Картинка на странице: место и размер в пунктах от левого верхнего угла. graphics — слой линий и заливок. */
 export type Picture = { x: number; y: number; w: number; h: number; data: Uint8Array; type: "png" | "jpeg"; graphics?: boolean };
 /** Таблица с цветом рамок (RRGGBB). */
 export type PageTable = Table & { color: string };
 /** Повёрнутая строка: x, y — начало линии букв; angle — градусы по часовой стрелке; width — длина строки. */
 export type Turned = { x: number; y: number; angle: number; width: number; run: Run };
-export type PageLayout = { width: number; height: number; rows: Row[]; pictures: Picture[]; tables: PageTable[]; turned: Turned[] };
+/** Отдельная горизонтальная линейка на странице (не таблица и не подчёркивание) — только для режима «удобно править». */
+export type Rule = { x0: number; x1: number; y: number; w: number };
+export type PageLayout = { width: number; height: number; rows: Row[]; pictures: Picture[]; tables: PageTable[]; turned: Turned[]; rules: Rule[] };
 
 const TEXT = new Set<number>([OPS.showText, OPS.showSpacedText, OPS.nextLineShowText, OPS.nextLineSetSpacingShowText]);
 const IMAGE = new Set<number>([OPS.paintImageXObject, OPS.paintInlineImageXObject]);
@@ -59,7 +66,7 @@ export function fontFace(pdfName: string, flags: { bold?: boolean; italic?: bool
   const generic = flags.mono ? "Courier New" : flags.serif ? "Times New Roman" : "Arial";
   // шрифта нет на этом компьютере (встроенный в PDF, как Golos) — Word подставил бы случайный, берём похожий стандартный
   const face = known ?? (junk || !installed(base) ? generic : base);
-  return { face, bold: !!flags.bold || style, italic: !!flags.italic || slant };
+  return { face, sub: !known && face !== base, bold: !!flags.bold || style, italic: !!flags.italic || slant };
 }
 
 const installedCache = new Map<string, boolean>();
@@ -133,7 +140,7 @@ export function natural(text: string, font: string, bold: boolean, italic: boole
 
 const hex2 = (n: number) => Math.round(n).toString(16).padStart(2, "0");
 
-type Part = { x: number; end: number; y: number; size: number; str: string; font: string; bold: boolean; italic: boolean; color: string; hidden: boolean; k?: number };
+type Part = { x: number; end: number; y: number; size: number; str: string; font: string; bold: boolean; italic: boolean; color: string; hidden: boolean; k?: number; sub?: boolean; u?: boolean; strike?: boolean; link?: string };
 
 /** Где на самом деле кончаются буквы куска (пт): pdf.js включает в ширину хвостовые сдвиги строки. */
 function inkRight(px: Uint8ClampedArray, w: number, h: number, x0: number, y0: number, x1: number, y1: number) {
@@ -162,7 +169,7 @@ function sampleColor(px: Uint8ClampedArray, w: number, h: number, x0: number, y0
 }
 
 /** pictures: false — без картинок и слоя графики (для таблиц Excel они не нужны, а это самое долгое). */
-async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayout> {
+async function pageLayout(page: PDFPageProxy, pictures: boolean, flow: boolean): Promise<PageLayout> {
   const vp = page.getViewport({ scale: 1 });
   const ol = (await page.getOperatorList({ annotationMode: AnnotationMode.ENABLE_STORAGE })) as unknown as OpList;
   const tc = await page.getTextContent();
@@ -187,9 +194,13 @@ async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayo
   const tpx = textCanvas.getContext("2d")!.getImageData(0, 0, textCanvas.width, textCanvas.height).data;
   const parts: Part[] = [];
   const turned: Turned[] = [];
+  // криво лежащий скан: все строки наклонены одинаково и чуть-чуть — выравниваем страницу целиком
+  const tilt = tiltOf(tc.items as TextItem[], vp.transform);
+  const [tc_, ts] = [Math.cos(-tilt), Math.sin(-tilt)], [mx, my] = [vp.width / 2, vp.height / 2];
+  const level = [tc_, ts, -ts, tc_, mx - mx * tc_ + my * ts, my - mx * ts - my * tc_];
   for (const it of tc.items as TextItem[]) {
     if (!("str" in it) || !it.str) continue;
-    const m = Util.transform(vp.transform, it.transform);
+    const m = tilt ? Util.transform(level, Util.transform(vp.transform, it.transform)) : Util.transform(vp.transform, it.transform);
     const size = Math.hypot(m[2], m[3]) || it.height || 10;
     const x = m[4], y = m[5];
     // по направлению строки: в пунктах вьюпорта ширина та же, что в PDF (масштаб 1)
@@ -197,14 +208,17 @@ async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayo
     let end = x + it.width * (m[0] / Math.hypot(it.transform[0], it.transform[1]) || 1);
     const ink = upright && it.str.trim() ? inkRight(tpx, textCanvas.width, textCanvas.height, x, y - size * 0.75, end, y + size * 0.15) : null;
     if (ink !== null && ink > x) end = Math.min(end, ink + size * 0.05);
-    let font = it.fontName, bold = false, italic = false;
+    let font = it.fontName, bold = false, italic = false, sub = false;
+    const symbols = plainSymbols(it.str);
     try {
       const f = page.commonObjs.get(it.fontName) as { name?: string; bold?: boolean; italic?: boolean; black?: boolean; isSerifFont?: boolean; isMonospace?: boolean; fallbackName?: string };
       const face = fontFace(f.name || f.fallbackName || "", { bold: f.bold || f.black, italic: f.italic, serif: f.isSerifFont || f.fallbackName === "serif", mono: f.isMonospace || f.fallbackName === "monospace" });
-      ({ face: font, bold, italic } = face);
+      ({ face: font, bold, italic, sub } = face);
+      if (/^(symbol|wingdings|webdings|zapf)/i.test(font)) font = "Arial"; // текст у них уже обычными знаками Юникода
     } catch {
       font = tc.styles[it.fontName]?.fontFamily === "serif" ? "Times New Roman" : "Arial";
     }
+    if (symbols !== it.str) { it.str = symbols; font = "Arial"; } // знаки шрифтов Symbol и Wingdings — обычными
     if (!upright) {
       if (it.str.trim()) {
         const angle = Math.atan2(m[1], m[0]);
@@ -212,12 +226,13 @@ async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayo
         // точки под буквами: прямоугольник вокруг повёрнутой строки
         const xs = [0, it.width].flatMap((t) => [0, size * 0.75].map((h) => x + c * t + s * h)), ys = [0, it.width].flatMap((t) => [0, size * 0.75].map((h) => y + s * t - c * h));
         const { color, hidden } = sampleColor(tpx, textCanvas.width, textCanvas.height, Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys));
-        if (!hidden) addTurned(turned, { x, y, angle: (angle * 180) / Math.PI, width: it.width, run: { text: it.str, font, bold, italic, size, color, x0: 0, x1: it.width } });
+        if (!hidden) addTurned(turned, { x, y, angle: (angle * 180) / Math.PI, width: it.width, run: { text: it.str, font, bold, italic, size, color, x0: 0, x1: it.width, y } });
       }
       continue;
     }
     const { color, hidden } = it.str.trim() ? sampleColor(tpx, textCanvas.width, textCanvas.height, x, y - size * 0.75, end, y + size * 0.15) : { color: "000000", hidden: false };
-    const part = { y, size, font, bold, italic, color, hidden };
+    const part: Omit<Part, "x" | "end" | "str"> = { y, size, font, bold, italic, color, hidden, ...(sub && { sub }) };
+    if (hidden) part.k = (end - x) / (natural(it.str, font, bold, italic, size) || 1); // распознанное слово: настоящая ширина к обычной
     // пробелы растянуты (слова разнесены по ширине строки): каждое слово — на своё место, иначе в Word
     // кусок пришлось бы растягивать межбуквенным интервалом
     const spaces = it.str.match(/ /g)?.length ?? 0;
@@ -231,7 +246,8 @@ async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayo
         const wx = x + w(it.str.slice(0, m.index)) * k;
         parts.push({ ...part, x: wx, end: wx + w(m[0]) * k, str: m[0] });
       }
-    } else if (extra > size * 0.35) {
+    } else if (!hidden && extra > size * (sub ? 1 : 0.35)) // у заменённого шрифта ширина своя: небольшая разница — ещё не растянутая строка
+     {
       for (const m of it.str.matchAll(/\S+/g)) {
         const wx = x + w(it.str.slice(0, m.index)) + extra * (it.str.slice(0, m.index).match(/ /g)?.length ?? 0);
         parts.push({ ...part, x: wx, end: wx + w(m[0]), str: m[0] });
@@ -243,10 +259,7 @@ async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayo
   // скан с распознанным (невидимым) текстом: показываем текст чёрным, а снимок страницы не переносим
   const scan = visible.length > 0 && visible.filter((p) => p.hidden).length > visible.length / 2;
   if (scan) {
-    const hs: number[] = [];
-    let h = 100;
-    ol.fnArray.forEach((f, i) => { if (f === OPS.setHScale) h = ol.argsArray[i]![0] as number; else if (TEXT.has(f)) hs.push(h); });
-    scanSizes(parts, hs.length === parts.filter((p) => p.str).length ? hs : null);
+    scanSizes(parts);
   }
 
   // ---------- таблицы ----------
@@ -255,7 +268,8 @@ async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayo
   const scanColor = new Map<Table, string>();
   let lineSegs: ReturnType<typeof rasterSegs> | null = null, linePx: Uint8ClampedArray | null = null, lineW = 0; // линии со снимка
   if (scan) {
-    const sc = await layer(page, RASTER_SCALE, () => true);
+    let sc = await layer(page, RASTER_SCALE, () => true);
+    if (tilt) sc = rotated(sc, tilt);
     const spx = sc.getContext("2d")!.getImageData(0, 0, sc.width, sc.height).data;
     lineSegs = rasterSegs(spx, sc.width, sc.height, RASTER_SCALE);
     [linePx, lineW] = [spx, sc.width];
@@ -268,7 +282,34 @@ async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayo
   const ruled = ruledTables((lineSegs ?? vectorSegs(ol, vp.transform)).filter((s) => !inFound(s)), parts.filter((p) => p.str.trim()));
   for (const t of ruled) if (lineSegs) scanColor.set(t, segColor(linePx!, lineW, t, RASTER_SCALE));
   found = [...found, ...ruled];
+  // таблицы совсем без линий — по тексту, который ещё не попал в найденные
+  const loose = parts.filter((p) => p.str.trim() && !found.some((t) => cellAt(t, p.x + 1, p.y - p.size * 0.3)));
+  const prose = gutters(loose.map((p) => ({ x0: p.x, x1: p.end, y0: p.y - p.size * 0.8, y1: p.y + p.size * 0.2, text: p.str })));
+  found = [...found, ...freeTables(loose, (x) => prose.some((g) => Math.abs(g - x) < 30), (s) => LIST_MARK.test(s))];
   const tableOps = new Set(found.flatMap((t) => [...t.ops]));
+  // линия под словами — подчёркивание, поперёк — зачёркивание: становятся оформлением текста, а не рисунком
+  const rules: Rule[] = [];
+  if (!scan) {
+    const usage = new Map<number, boolean>(); // команда → все её линии стали оформлением текста (или линейками)
+    for (const h of horizontals(vectorSegs(ol, vp.transform))) {
+      if (h.w > 2.5 || h.ops.some((o) => tableOps.has(o))) continue;
+      let covered = 0;
+      const near = parts.filter((p) => p.str.trim() && p.end > h.x0 + 1 && p.x < h.x1 - 1 && (h.y0 - p.y) / p.size > -0.42 && (h.y0 - p.y) / p.size < 0.3 && Math.abs((h.y0 - p.y) / p.size + 0.08) > 0.06);
+      for (const p of near) covered += Math.min(p.end, h.x1) - Math.max(p.x, h.x0);
+      const text = covered > (h.x1 - h.x0) * 0.75; // почти вся линия — под буквами
+      if (text) for (const p of near) mark(parts, p, h.x0, h.x1, h.y0 > p.y ? { u: true } : { strike: true });
+      else if (flow && h.x1 - h.x0 > 40) rules.push({ x0: h.x0, x1: h.x1, y: h.y0, w: h.w });
+      for (const o of h.ops) usage.set(o, (usage.get(o) ?? true) && (text || (flow && h.x1 - h.x0 > 40)));
+    }
+    for (const [o, all] of usage) if (all) tableOps.add(o);
+  }
+  // ссылки: только обычные адреса (как и при щелчке в программе)
+  for (const a of await page.getAnnotations().catch(() => [])) {
+    if (a.subtype !== "Link" || typeof a.url !== "string" || !/^(https?|mailto):/i.test(a.url)) continue;
+    const [ax, ay] = vp.convertToViewportPoint(a.rect[0], a.rect[1]), [bx, by] = vp.convertToViewportPoint(a.rect[2], a.rect[3]);
+    const [x0, x1, y0, y1] = [Math.min(ax, bx), Math.max(ax, bx), Math.min(ay, by), Math.max(ay, by)];
+    for (const p of parts.filter((q) => /[\p{L}\p{N}]/u.test(q.str) && q.end > x0 && q.x < x1 && q.y - q.size * 0.3 > y0 && q.y - q.size * 0.3 < y1)) mark(parts, p, x0, x1, { link: a.url });
+  }
 
   // ---------- картинки ----------
   const pics: Picture[] = [];
@@ -278,7 +319,17 @@ async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayo
   for (const t of found) tables.push({ ...t, color: scanColor.get(t) ?? (pictures ? await lineColor(page, t) : "000000") });
   if (pictures) {
     const g = await layer(page, IMG_SCALE, (i, l) => !(separate.has(i) || tableOps.has(i) || (TEXT.has(l.fnArray[i]) && !inAnnot[i])));
-    const gpx = g.getContext("2d")!.getImageData(0, 0, g.width, g.height).data;
+    const gctx = g.getContext("2d", { willReadFrequently: true })!;
+    // закрашенная ячейка таблицы — заливка ячейки, а не рисунок под таблицей
+    for (const t of tables) for (const row of t.rows) for (const c of row) {
+      const [x0, x1, y0, y1] = [t.xs[c.c], t.xs[c.c + c.span], t.ys[c.r], t.ys[c.r + 1]];
+      const at = [[x0 + 2, y0 + 2], [x1 - 2, y0 + 2], [x0 + 2, y1 - 2], [x1 - 2, y1 - 2]].map(([x, y]) => gctx.getImageData(Math.round(x * IMG_SCALE), Math.round(y * IMG_SCALE), 1, 1).data);
+      const [r, gr, b, a] = at[0];
+      if (a < 250 || at.some((d) => Math.abs(d[0] - r) + Math.abs(d[1] - gr) + Math.abs(d[2] - b) + Math.abs(d[3] - a) > 12)) continue;
+      if (Math.min(r, gr, b) < 253) c.fill = [r, gr, b].map((v) => v.toString(16).padStart(2, "0")).join("").toUpperCase();
+      gctx.clearRect((x0 - 1) * IMG_SCALE, (y0 - 1) * IMG_SCALE, (x1 - x0 + 2) * IMG_SCALE, (y1 - y0 + 2) * IMG_SCALE);
+    }
+    const gpx = gctx.getImageData(0, 0, g.width, g.height).data;
     const gb = inkBox(gpx, g.width, g.height, true);
     if (gb) pics.push(await crop(g, gb, IMG_SCALE, true));
     g.width = g.height = 0;
@@ -292,7 +343,7 @@ async function pageLayout(page: PDFPageProxy, pictures = true): Promise<PageLayo
   page.cleanup();
   // вертикаль таблицы между кусками — это разные ячейки: куски не склеиваем
   const wall = (x0: number, x1: number, y: number) => wallIn(found, x0, x1, y);
-  return { width: vp.width, height: vp.height, rows: rows(parts, wall), pictures: pics, tables, turned };
+  return { width: vp.width, height: vp.height, rows: rows(parts, wall), pictures: pics, tables, turned, rules };
 }
 
 /** Цвет рамок таблицы: средний по середине её линий на отрисовке только этих линий. */
@@ -319,16 +370,13 @@ function segColor(px: Uint8ClampedArray, w: number, t: Table, scale: number) {
   return n ? hex2(r / n) + hex2(gg / n) + hex2(b / n) : "000000";
 }
 
-const median = (a: number[]) => [...a].sort((p, q) => p - q)[a.length >> 1];
 
 /**
  * Распознанный текст скана: размер шрифта у него условный, а слово растянуто по ширине на снимке
  * (pdf.js эту растяжку в ширину не включает). Настоящий размер — по шагу от слова до следующего слова
  * строки (слово + пробел), один на строку; текст — чёрным.
  */
-function scanSizes(parts: Part[], hscale: number[] | null) {
-  // точная растяжка слова — из команд страницы (Tz перед каждым словом, так вшивает распознавание программа)
-  if (hscale) parts.filter((p) => p.str).forEach((p, i) => { p.k = hscale[i] / 100; });
+function scanSizes(parts: Part[]) {
   const words = parts.filter((p) => p.str.trim()).sort((a, b) => a.y - b.y || a.x - b.x);
   const lines: Part[][] = [];
   for (const p of words) {
@@ -336,14 +384,22 @@ function scanSizes(parts: Part[], hscale: number[] | null) {
     if (last && Math.abs(p.y - last[0].y) < last[0].size * 0.5) last.push(p);
     else lines.push([p]);
   }
-  const k = lines.map((l) => {
-    const ks = (l.every((p) => p.k) ? l.map((p) => p.k!) : l.slice(0, -1).map((p, i) => (l[i + 1].x - p.x) / natural(p.str + " ", p.font, p.bold, p.italic, p.size))).filter((v) => v > 0.5 && v < 3);
-    return ks.length ? median(ks) : null;
-  });
-  const all = k.filter((v): v is number => v !== null);
-  const fallback = all.length ? median(all) : 1;
-  lines.forEach((l, i) => {
-    for (const p of l) p.size *= k[i] ?? fallback;
+  for (const l of lines) l.sort((a, b) => a.x - b.x); // у выровненного скана слова строки чуть разной высоты
+  // размер шрифта — по ширине слов: высота рамки распознавания гуляет от строки к строке. Короткие слова
+  // («1», «в») меряются грубо, поэтому слово весит столько, сколько в нём букв
+  const middle = (v: [number, number][]) => {
+    v.sort((a, b) => a[0] - b[0]);
+    let left = v.reduce((s, x) => s + x[1], 0) / 2;
+    for (const [size, w] of v) if ((left -= w) <= 0) return size;
+    return 0;
+  };
+  const sized = (l: Part[]) => l.filter((p) => p.k! > 0.4 && p.k! < 4).map((p): [number, number] => [p.size * p.k!, p.str.trim().length ** 2]);
+  const main = middle(lines.flatMap(sized));
+  lines.forEach((l) => {
+    const own = middle(sized(l)), letters = l.reduce((s, p) => s + p.str.trim().length, 0);
+    // почти основной размер — это он и есть; у пары знаков судить не по чему
+    const size = !main ? 0 : !own || Math.abs(own / main - 1) < (letters < 5 ? 0.35 : 0.14) ? main : own;
+    if (size) for (const p of l) p.size = size;
     // конец слова — до пробела перед следующим словом, у последнего — по ширине букв
     l.forEach((p, j) => {
       const w = natural(p.str, p.font, p.bold, p.italic, p.size);
@@ -353,6 +409,16 @@ function scanSizes(parts: Part[], hscale: number[] | null) {
   });
   for (const p of parts) if (p.hidden) p.color = "000000";
 }
+
+// знаки шрифтов Symbol и Wingdings лежат в «частной» области Юникода: другим шрифтом они — пустые квадраты
+const SYMBOLS: Record<number, string> = {
+  0xf0b7: "•", 0xf0a7: "▪", 0xf0a8: "◻", 0xf0fc: "✓", 0xf0fb: "✗", 0xf0d8: "➢", 0xf0e0: "→", 0xf0de: "⇒", 0xf076: "❖", 0xf06e: "■", 0xf06f: "□", 0xf071: "❑", 0xf0fe: "☑", 0xf0a3: "☐",
+  0xf02d: "–", 0xf0b0: "°", 0xf0b1: "±", 0xf0b4: "×", 0xf0b3: "≥", 0xf0b9: "≠", 0xf0ae: "→", 0xf020: " ",
+};
+const plainSymbols = (s: string) => s.replace(/[\uF000-\uF0FF]/g, (c) => SYMBOLS[c.charCodeAt(0)] ?? String.fromCharCode(c.charCodeAt(0) - 0xf000));
+
+/** Маркер или номер пункта списка: «•», «–», «1.», «2)», «а)», «1.2.». */
+export const LIST_MARK = /^([•◦▪■□◻❖❑➢✓✗→⇒☑☐·‣*–—-]|o|\(?(\d{1,3}|[a-zа-яё]|[ivx]{1,4})[.)]|\d{1,2}(\.\d{1,2}){1,3}\.?)$/i;
 
 /** Повёрнутый кусок — к строке, которую он продолжает (тот же угол, та же линия), или новой строкой. */
 function addTurned(list: Turned[], t: Turned) {
@@ -367,6 +433,38 @@ function addTurned(list: Turned[], t: Turned) {
   const along = (t.x - prev.x) * Math.cos(a) + (t.y - prev.y) * Math.sin(a);
   prev.run.text += (along - prev.width > size * 0.15 && !/\s$/.test(prev.run.text) ? " " : "") + t.run.text;
   prev.width = prev.run.x1 = along + t.width;
+}
+
+/** Общий наклон строк страницы в радианах; 0 — ровная (или наклонён только отдельный текст). */
+function tiltOf(items: TextItem[], vt: number[]) {
+  const a = items.flatMap((it) => {
+    if (!("str" in it) || it.str.trim().length < 3) return [];
+    const m = Util.transform(vt, it.transform);
+    return [Math.atan2(m[1], m[0])];
+  }).sort((p, q) => p - q);
+  if (a.length < 5) return 0;
+  const mid = a[a.length >> 1], deg = Math.PI / 180;
+  const same = a.filter((v) => Math.abs(v - mid) < 1.2 * deg).length;
+  return Math.abs(mid) > 0.12 * deg && Math.abs(mid) < 8 * deg && same > a.length * 0.7 ? mid : 0;
+}
+
+/** Слова куска p между x0 и x1 получают оформление how; если это не весь кусок — он делится. */
+function mark(parts: Part[], p: Part, x0: number, x1: number, how: Partial<Part>) {
+  const w = (s: string) => natural(s, p.font, p.bold, p.italic, p.size);
+  const k = (p.end - p.x) / (w(p.str) || 1);
+  const out: (Part & { on: boolean })[] = [];
+  for (const m of p.str.matchAll(/\s*\S+\s*$|\s*\S+/g)) {
+    const a = p.x + w(p.str.slice(0, m.index)) * k, b = p.x + w(p.str.slice(0, m.index + m[0].length)) * k;
+    const lead = w(m[0].match(/^\s*/)![0]) * k, mid = (a + lead + b) / 2, on = mid > x0 && mid < x1;
+    const last = out.at(-1);
+    if (last && last.on === on) { last.str += m[0]; last.end = b; }
+    else {
+      // пробел на стыке остаётся у прежнего куска, а не подчёркивается
+      if (last && lead) last.str += m[0].match(/^\s*/)![0];
+      out.push({ ...p, ...(on && how), on, str: last ? m[0].trimStart() : m[0], x: last ? a + lead : a, end: b });
+    }
+  }
+  if (out.length) { out.at(-1)!.end = p.end; parts.splice(parts.indexOf(p), 1, ...out.map(({ on: _, ...q }) => q)); }
 }
 
 /** Куски текста → строки (по линии букв) → части строки (по большим промежуткам) → куски одного оформления. */
@@ -387,19 +485,23 @@ function rows(parts: Part[], wall: (x0: number, x1: number, y: number) => boolea
     if (!ps.some((p) => p.str.trim())) continue;
     const segs: Run[][] = [];
     let seg: Run[] = [], prevEnd = -Infinity, prevX = -Infinity;
+    const cut = splitGap(ps.filter((p) => p.str.trim()), l.size);
     for (const p of ps) {
+      // отдельный кусок из пробелов — просто пробел: его ширина закрывала бы промежуток между столбцами
+      if (!p.str.trim()) { const t = seg.at(-1); if (t && !/\s$/.test(t.text)) t.text += " "; continue; }
       const gap = p.x - prevEnd;
       // линию таблицы ищем от начала прежнего куска: у скана конец слова продлён до следующего
-      if (seg.length && (gap > l.size * 2 || wall(prevX + 0.5, p.x, l.y - l.size * 0.3))) { segs.push(seg); seg = []; }
+      // после маркера списка отступ маленький, но это табуляция, а не пробел
+      const afterMark = !segs.length && seg.length === 1 && gap > l.size * 0.45 && LIST_MARK.test(seg[0].text.trim());
+      if (seg.length && (gap > cut || afterMark || wall(prevX + 0.5, p.x, l.y - l.size * 0.3))) { segs.push(seg); seg = []; }
       const last = seg.at(-1);
       const space = last && gap > p.size * 0.15 && !/\s$/.test(last.text) && !/^\s/.test(p.str) ? " " : "";
-      if (!seg.length && !p.str.trim()) { continue; } // часть строки не начинается с пробелов
-      if (last && last.font === p.font && last.bold === p.bold && last.italic === p.italic && Math.abs(last.size - p.size) < 0.25 && last.color === p.color) {
+      if (last && last.font === p.font && last.bold === p.bold && last.italic === p.italic && Math.abs(last.size - p.size) < 0.25 && last.color === p.color && last.u === p.u && last.strike === p.strike && last.link === p.link && Math.abs(last.y - p.y) < 0.5) {
         last.text += space + p.str;
         last.x1 = Math.max(last.x1, p.end);
       } else {
         if (space) last!.text += space;
-        seg.push({ text: p.str, font: p.font, bold: p.bold, italic: p.italic, size: p.size, color: p.color, x0: p.x, x1: p.end });
+        seg.push({ text: p.str, font: p.font, bold: p.bold, italic: p.italic, size: p.size, color: p.color, x0: p.x, x1: p.end, y: p.y, ...(p.sub && { sub: true }), ...(p.u && { u: true }), ...(p.strike && { strike: true }), ...(p.link && { link: p.link }) });
       }
       prevEnd = Math.max(prevEnd, p.end);
       prevX = p.x;
@@ -410,16 +512,29 @@ function rows(parts: Part[], wall: (x0: number, x1: number, y: number) => boolea
       if (s.length) s[s.length - 1].text = s[s.length - 1].text.trimEnd();
     }
     const kept = segs.filter((s) => s.length);
-    if (kept.length) out.push({ y: l.y, size: l.size, segs: kept });
+    if (!kept.length) continue;
+    const [m, t] = kept;
+    // «•» или «1.» и текст рядом — пункт списка (а не две колонки)
+    const mark = kept.length === 2 && m.length === 1 && LIST_MARK.test(m[0].text.trim()) && t[0].x0 - m[0].x1 < l.size * 4 && !wall(m[0].x0 + 0.5, t[0].x0, l.y - l.size * 0.3) ? m[0] : undefined;
+    out.push({ y: l.y, size: l.size, segs: mark ? [t] : kept, ...(mark && { mark }) });
   }
+  // «1.2.  Наименование…» с красной строкой: следующая строка левее номера — это обычный абзац, растянутый по ширине
+  out.forEach((r, i) => {
+    const m = r.mark, next = out[i + 1];
+    if (!m || !next || next.mark || next.y - r.y > r.size * 1.9 || next.segs[0][0].x0 > m.x0 - r.size * 0.5) return;
+    const t = r.segs[0][0];
+    if (t.font === m.font && t.bold === m.bold && t.italic === m.italic && t.color === m.color && Math.abs(t.size - m.size) < 0.25) { t.text = `${m.text.trim()} ${t.text}`; t.x0 = m.x0; }
+    else r.segs[0].unshift({ ...m, text: `${m.text.trim()} ` });
+    delete r.mark;
+  });
   return out;
 }
 
 /** Вёрстка выбранных страниц (номера с 1). */
-export async function readLayout(doc: PDFDocumentProxy, pages: number[], onProgress: Progress, pictures = true): Promise<PageLayout[]> {
+export async function readLayout(doc: PDFDocumentProxy, pages: number[], onProgress: Progress, pictures = true, flow = false): Promise<PageLayout[]> {
   const out: PageLayout[] = [];
   for (const [i, n] of pages.entries()) {
-    out.push(await pageLayout(await doc.getPage(n), pictures));
+    out.push(await pageLayout(await doc.getPage(n), pictures, flow));
     onProgress(i + 1, pages.length);
   }
   return out;

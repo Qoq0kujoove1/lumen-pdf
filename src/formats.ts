@@ -119,28 +119,6 @@ export function toMarkdown(pages: PageText[]) {
   return new Blob([pages.map((p) => p.blocks.map(md).join("\n\n")).join("\n\n---\n\n") + "\n"], { type: "text/markdown;charset=utf-8" });
 }
 
-// ---------- OpenDocument (.odt) — LibreOffice, «Р7-Офис», МойОфис ----------
-export function toOdt(pages: PageText[]) {
-  const NS = `xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"`;
-  const el = (b: Block, first: boolean) => {
-    const style = (name: string) => (first ? `${name}_break` : name);
-    if (b.kind === "p") return `<text:p text:style-name="${style("Body")}">${esc(b.text)}</text:p>`;
-    const lvl = b.kind === "h1" ? 1 : 2;
-    return `<text:h text:style-name="${style(`H${lvl}`)}" text:outline-level="${lvl}">${esc(b.text)}</text:h>`;
-  };
-  // первый абзац каждой страницы, кроме первой, — с новой страницы
-  const body = pages.map((p, i) => p.blocks.map((b, k) => el(b, i > 0 && k === 0)).join("")).join("");
-  const para = (name: string, extra: string, text: string) => `<style:style style:name="${name}" style:family="paragraph"><style:paragraph-properties fo:margin-bottom="0.2cm" ${extra}/><style:text-properties ${text}/></style:style>`;
-  const font = `style:font-name="Liberation Sans" fo:font-family="Calibri, 'Liberation Sans', Arial"`;
-  const kinds = [["Body", `${font} fo:font-size="11pt"`], ["H1", `${font} fo:font-size="16pt" fo:font-weight="bold"`], ["H2", `${font} fo:font-size="13pt" fo:font-weight="bold"`]];
-  const auto = kinds.map(([n, t]) => para(`${n}_break`, `fo:break-before="page"`, t) + para(n, "", t)).join("");
-  return zip([
-    { name: "mimetype", data: "application/vnd.oasis.opendocument.text" }, // первым и без сжатия — так требует формат
-    { name: "META-INF/manifest.xml", data: `${XML}<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2"><manifest:file-entry manifest:full-path="/" manifest:version="1.2" manifest:media-type="application/vnd.oasis.opendocument.text"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>` },
-    { name: "content.xml", data: `${XML}<office:document-content ${NS} office:version="1.2"><office:automatic-styles>${auto}</office:automatic-styles><office:body><office:text>${body}</office:text></office:body></office:document-content>` },
-  ], "application/vnd.oasis.opendocument.text");
-}
-
 // ---------- RTF — открывается в WordPad и любом редакторе ----------
 export function toRtf(pages: PageText[]) {
   // ASCII как есть, служебные \ { } экранируем, остальное — \uN? (знаковое 16-битное число)

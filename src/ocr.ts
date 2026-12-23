@@ -11,6 +11,8 @@ import fontkit from "@pdf-lib/fontkit";
 import { OEM, PSM, createWorker, type Line, type Worker } from "tesseract.js";
 import { cleanSave } from "./clean";
 import { columnOrder } from "./columns";
+import { back, rotated, skewOf } from "./deskew";
+import { findTables, rasterSegs, type Table } from "./tables";
 
 const OCR = new URL("ocr/", document.baseURI).href;
 // невидимый текст — шрифтом интерфейса Golos: в нём есть и казахские буквы (в Liberation Sans из pdf.js их нет)
@@ -44,7 +46,7 @@ function* words(lines: Line[]) {
       b && b.x1 !== b.x0 ? b.y0 + ((b.y1 - b.y0) * (x - b.x0)) / (b.x1 - b.x0) : line.bbox.y1;
     for (const w of line.words) {
       const text = w.text.trim();
-      if (!text || w.confidence < 20) continue;
+      if (!text || w.confidence < 20 || /^[|¦;=~_]+$/.test(text)) continue; // одинокая черта — остаток рамки, а не слово
       yield { text, x0: w.bbox.x0, x1: w.bbox.x1, y0: baseAt(w.bbox.x0), y1: baseAt(w.bbox.x1), h: line.bbox.y1 - line.bbox.y0 };
     }
   }
@@ -111,6 +113,133 @@ async function fixLatin(lines: Line[], canvas: HTMLCanvasElement, eng: () => Pro
   }
 }
 
+// ---------- Таблицы на скане ----------
+// Рамка таблицы читается буквами и прилипает к словам («|Бумага», «!Картридж»), а короткие слова в ячейках
+// теряются. Находим сетку на снимке, стираем её линии (только на копии для распознавания), а ячейки, где краска
+// есть, а слов нет, читаем отдельно и крупнее.
+const GRID = 150 / 72; // сетку ищем при 150 dpi: на крупном снимке линии толще, чем рассчитан поиск
+const MAX_CELLS = 120;
+
+function gridOf(canvas: HTMLCanvasElement) {
+  const k = DPI / 72, small = document.createElement("canvas");
+  [small.width, small.height] = [Math.round((canvas.width * GRID) / k), Math.round((canvas.height * GRID) / k)];
+  const sg = small.getContext("2d", { willReadFrequently: true })!;
+  sg.imageSmoothingQuality = "high";
+  sg.drawImage(canvas, 0, 0, small.width, small.height);
+  const tables = findTables(rasterSegs(sg.getImageData(0, 0, small.width, small.height).data, small.width, small.height, GRID));
+  small.width = small.height = 0;
+  return tables;
+}
+
+function eraseGrid(tables: Table[], canvas: HTMLCanvasElement) {
+  const g = canvas.getContext("2d", { willReadFrequently: true })!, k = DPI / 72;
+  const reach = Math.round(2.2 * k), step = Math.round(9 * k); // линия может идти чуть под углом — ведём стирание кусками вдоль неё
+  for (const s of tables.flatMap((t) => t.segs)) {
+    const horiz = s.y0 === s.y1, mid = Math.round((horiz ? s.y0 : s.x0) * k), a = (horiz ? s.x0 : s.y0) * k, b = (horiz ? s.x1 : s.y1) * k;
+    for (let p = Math.floor(a) - 4; p < b + 4; p += step) {
+      const len = Math.min(step, Math.ceil(b) + 4 - p), size = 2 * reach + 1;
+      const [x, y] = horiz ? [p, mid - reach] : [mid - reach, p];
+      const img = horiz ? g.getImageData(x, y, len, size) : g.getImageData(x, y, size, len), d = img.data;
+      const at = (along: number, across: number) => (horiz ? across * len + along : along * size + across) * 4;
+      // бумага — самый частый тон вокруг; полоса — где темнее почти весь кусок (буква столько не закрывает)
+      const tone = median(Array.from({ length: len * size }, (_, i) => d[i * 4 + 1]));
+      const dark = Array.from({ length: size }, (_, q) => { let n = 0; for (let i = 0; i < len; i++) if (d[at(i, q) + 1] < tone - 18) n++; return n > len * 0.7; });
+      if (!dark.includes(true)) continue;
+      const paper = [0, 1, 2].map((c) => median(Array.from({ length: len * size }, (_, i) => d[i * 4 + c])));
+      for (let q = 0; q < size; q++) {
+        if (!dark[q] && !dark[q - 1] && !dark[q + 1] && !dark[q - 2] && !dark[q + 2]) continue;
+        for (let i = 0; i < len; i++) for (let c = 0; c < 3; c++) d[at(i, q) + c] = paper[c];
+      }
+      g.putImageData(img, x, y);
+    }
+  }
+}
+
+async function missedCells(tables: Table[], lines: Line[], canvas: HTMLCanvasElement, worker: Worker) {
+  const k = DPI / 72;
+  const g = canvas.getContext("2d", { willReadFrequently: true })!;
+  // одинокий знак прямо на линии сетки — огрызок рамки, а не буква
+  for (const { segs } of tables) for (const l of lines) l.words = l.words.filter(({ text, bbox: b, confidence }) => text.trim().length > 1
+    || (confidence > 40 && !segs.some((v) => b.x1 > (v.x0 - 1) * k && b.x0 < (v.x1 + 1) * k && b.y1 > (v.y0 - 1) * k && b.y0 < (v.y1 + 1) * k)));
+  let left = MAX_CELLS, psm = false;
+  for (const t of tables) for (const row of t.rows) for (const c of row) {
+    if (c.vmerge === "continue" || left <= 0) continue;
+    let r1 = c.r;
+    while (c.vmerge === "restart" && t.rows[r1 + 1]?.find((x) => x.c === c.c)?.vmerge === "continue") r1++;
+    // внутренность ячейки без линий рамки
+    const x0 = Math.round((t.xs[c.c] + 1.5) * k), x1 = Math.round((t.xs[c.c + c.span] - 1.5) * k), y0 = Math.round((t.ys[c.r] + 1.5) * k), y1 = Math.round((t.ys[r1 + 1] - 1.5) * k);
+    const w = x1 - x0, h = y1 - y0;
+    if (w < 12 || h < 12) continue;
+    const inside = lines.flatMap((l) => l.words.map((word) => ({ l, word }))).filter(({ word: { bbox: b } }) => (b.x0 + b.x1) / 2 > x0 && (b.x0 + b.x1) / 2 < x1 && (b.y0 + b.y1) / 2 > y0 && (b.y0 + b.y1) / 2 < y1);
+    const good = inside.filter(({ word }) => word.confidence >= 20 && word.text.trim());
+    const px = g.getImageData(x0, y0, w, h).data;
+    // краска вне уже прочитанных слов
+    let ink = 0, bx0 = w, bx1 = 0, by0 = h, by1 = 0;
+    const paper = median([...Array(200)].map((_, i) => px[Math.floor((i / 200) * w * h) * 4 + 1]));
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      if (px[(y * w + x) * 4 + 1] > paper - 70) continue;
+      const [X, Y] = [x + x0, y + y0];
+      if (good.some(({ word: { bbox: b } }) => X >= b.x0 - 6 && X <= b.x1 + 6 && Y >= b.y0 - 8 && Y <= b.y1 + 8)) continue;
+      ink++;
+      if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
+    }
+    // точка, соринка или остаток линии — не слово
+    if (ink < 60 || bx1 - bx0 < 6 || by1 - by0 < 14 || ink > (bx1 - bx0) * (by1 - by0) * 0.75) continue;
+    left--;
+    // читаем всю ячейку крупно, с белыми полями
+    const zoom = 1.6, pad = 30, cut = document.createElement("canvas");
+    [cut.width, cut.height] = [Math.round(w * zoom) + 2 * pad, Math.round(h * zoom) + 2 * pad];
+    const cg = cut.getContext("2d")!;
+    cg.fillStyle = `rgb(${paper},${paper},${paper})`;
+    cg.fillRect(0, 0, cut.width, cut.height);
+    cg.imageSmoothingQuality = "high";
+    cg.drawImage(canvas, x0, y0, w, h, pad, pad, w * zoom, h * zoom);
+    if (!psm) { await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_BLOCK }); psm = true; }
+    const { data } = await worker.recognize(cut, {}, { blocks: true, text: false });
+    cut.width = cut.height = 0;
+    const X = (v: number) => (v - pad) / zoom + x0, Y = (v: number) => (v - pad) / zoom + y0;
+    const box = (b: Line["bbox"]) => ({ x0: X(b.x0), x1: X(b.x1), y0: Y(b.y0), y1: Y(b.y1) });
+    const fresh = (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines)).map((l) => ({
+      ...l, bbox: box(l.bbox), baseline: { ...l.baseline, ...box(l.baseline) },
+      words: l.words.filter((v) => v.confidence >= 45 && /[\p{L}\p{N}№%]/u.test(v.text)).map((v) => ({ ...v, bbox: box(v.bbox) })),
+    })).filter((l) => l.words.length);
+    // лучше то прочтение, где больше уверенно узнанных букв
+    const weight = (ws: Word[]) => ws.reduce((s, v) => s + v.text.trim().length * v.confidence, 0);
+    if (weight(fresh.flatMap((l) => l.words)) <= weight(good.map((v) => v.word)) * 1.05) continue;
+    for (const { l, word } of inside) l.words.splice(l.words.indexOf(word), 1);
+    lines.push(...(fresh as Line[]));
+  }
+  if (psm) await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
+}
+const median = (v: number[]) => v.sort((a, b) => a - b)[v.length >> 1];
+
+/** Кружок списка читается как «е», «“ —», «*»: одинокий знак в начале строки, а до текста — широкий отступ. */
+function bullet(l: Line) {
+  const [a, b, c] = l.words, h = l.bbox.y1 - l.bbox.y0;
+  if (!b || !/^[“”"'„*°·•●©®¢eе]$/.test(a.text.trim())) return;
+  const dash = c && /^[—–-]$/.test(b.text.trim()), next = dash ? c : b;
+  if (next.bbox.x0 - a.bbox.x1 < h * 0.45) return;
+  a.text = "•";
+  if (dash) l.words.splice(1, 1);
+}
+
+/** Слова прочитаны на выровненном снимке — возвращаем их на место, на наклонённую страницу. */
+function unskew(lines: Line[], angle: number, w: number, h: number) {
+  for (const l of lines) {
+    const b = l.baseline, flat = b && b.x1 !== b.x0;
+    const base = (x: number) => (flat ? b.y0 + ((b.y1 - b.y0) * (x - b.x0)) / (b.x1 - b.x0) : l.bbox.y1);
+    const at = (x: number) => back(x, base(x), angle, w, h);
+    for (const word of l.words) {
+      const [p, q] = [at(word.bbox.x0), at(word.bbox.x1)], up = word.bbox.y1 - word.bbox.y0;
+      word.bbox = { x0: p[0], x1: q[0], y0: Math.min(p[1], q[1]) - up, y1: Math.max(p[1], q[1]) };
+    }
+    const [p, q] = [at(l.bbox.x0), at(l.bbox.x1)];
+    l.baseline = { ...b, x0: p[0], y0: p[1], x1: q[0], y1: q[1] };
+    // высота строки (по ней — размер шрифта) от поворота не меняется
+    l.bbox = { x0: p[0], x1: q[0], y0: p[1] - (l.bbox.y1 - l.bbox.y0), y1: p[1] };
+  }
+}
+
 /** Распознанная страница: номер (с 1), снимок области страницы (для перевода координат) и строки со словами. */
 export type OcrPage = { n: number; viewport: PageViewport; lines: Line[] };
 
@@ -132,10 +261,22 @@ export async function recognize(doc: PDFDocumentProxy, pages: number[], onProgre
       if (signal.aborted) break;
       const n = pages[current];
       onProgress(n, current, pages.length, 0);
-      const { canvas, viewport } = await render(doc, n);
+      const { canvas: photo, viewport } = await render(doc, n);
+      // скан лёг криво: читаем выровненный снимок, а слова потом ставим на их настоящие места
+      const angle = skewOf(photo), canvas = angle ? rotated(photo, angle) : photo;
+      if (angle) photo.width = photo.height = 0;
+      const tables = gridOf(canvas);
+      eraseGrid(tables, canvas);
       const { data } = await worker.recognize(canvas, {}, { blocks: true, text: false });
       const lines = (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines));
+      await missedCells(tables, lines, canvas, worker);
+      for (const l of lines) bullet(l);
+      // «№» модель часто читает как «Ме» или «Ne» — таких слов нет
+      for (const l of lines) for (const w of l.words) if (/^(Ме|Мe|Nе|Ne|Ng)$/.test(w.text.trim())) w.text = "№";
+      // «ООО «Пример»» — три буквы, а не три нуля
+      for (const l of lines) l.words.forEach((w, i) => { if (w.text.trim() === "000" && /^[«"“]/.test(l.words[i + 1]?.text ?? "")) w.text = "ООО"; });
       await fixLatin(lines, canvas, eng);
+      if (angle) unskew(lines, angle, canvas.width, canvas.height);
       canvas.width = canvas.height = 0;
       out.push({ n, viewport, lines });
     }

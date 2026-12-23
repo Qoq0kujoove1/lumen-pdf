@@ -1776,12 +1776,17 @@ const FORMATS: Format[] = [
   { id: "tiff", name: "TIFF", ext: "tiff", note: "один файл, все страницы", group: "image" },
 ];
 const GROUPS: Record<Group, { title: string; hint: string }> = {
-  text: { title: "Документы", hint: "Word и веб-страница — как в PDF: текст с теми же шрифтами, размером и цветом на своих местах, каждая картинка отдельно, линии таблиц и рамки. Остальные форматы — только текст: заголовки и абзацы." },
-  table: { title: "Таблицы", hint: "Каждая строка страницы — строка таблицы, колонки — по промежуткам в тексте. Суммы и количества становятся числами." },
+  text: { title: "Документы", hint: "Только текст: заголовки и абзацы, без картинок и оформления." },
+  table: { title: "Таблицы", hint: "Каждая строка страницы — строка таблицы, таблицы — ячейка в ячейку, с линиями и без. Суммы и количества становятся числами." },
   image: { title: "Картинки", hint: "Страницы как есть, с пометками и подписями. Несколько страниц в PNG, JPG и WebP — архивом zip." },
 };
 const exportDlg = $<HTMLDialogElement>("exportDlg");
-let exp = { fmt: "docx", dpi: 150, pages: "all" };
+// Word и OpenDocument: «точно» — каждая строка на своём месте; «удобно» — настоящие абзацы, списки, колонтитулы
+const WORD_MODES: Record<string, string> = {
+  exact: "Выглядит как PDF: каждая строка на своём месте, шрифты, цвета, картинки и таблицы те же. Подходит, чтобы отправить или поправить пару слов.",
+  edit: "Обычный документ: строки переносятся сами, нумерация, колонтитулы, сноски и ссылки настоящие. Подходит, чтобы дописывать и переделывать; вид может немного отличаться от PDF.",
+};
+let exp = { fmt: "docx", dpi: 150, pages: "all", mode: "exact" };
 try { exp = { ...exp, ...JSON.parse(localStorage.getItem("as-pdf.export") || "{}") }; } catch { /* по умолчанию */ }
 $("exportFormats").innerHTML = (Object.keys(GROUPS) as Group[]).map((g) => `<div class="group"><b>${GROUPS[g].title}</b><div class="tiles">${FORMATS.filter((f) => f.group === g)
   .map((f) => `<button type="button" class="fmt" data-v="${f.id}"><span>${f.name} <small>.${f.ext}</small></span><small>${f.note}</small></button>`).join("")}</div></div>`).join("");
@@ -1792,8 +1797,14 @@ function renderExport() {
   for (const b of $$<HTMLElement>("button", $("exportPages"))) b.classList.toggle("on", b.dataset.v === exp.pages);
   for (const b of $$<HTMLElement>("button", $("exportDpi"))) b.classList.toggle("on", b.dataset.v === String(exp.dpi));
   $("exportRange").hidden = exp.pages !== "range";
+  const word = f.id === "docx" || f.id === "odt";
+  if (!(exp.mode in WORD_MODES)) exp.mode = "exact";
+  for (const b of $$<HTMLElement>("button", $("exportMode"))) b.classList.toggle("on", b.dataset.v === exp.mode);
+  // обе настройки — на одном месте: высота окна от выбора формата не прыгает
+  $("exportModeRow").hidden = !word;
+  $("exportDpiRow").hidden = word;
   $("exportDpiRow").style.visibility = f.group === "image" ? "" : "hidden";
-  $("exportHint").textContent = GROUPS[f.group].hint;
+  $("exportHint").textContent = word ? WORD_MODES[exp.mode] : f.id === "html" ? "Выглядит как PDF: текст, картинки, таблицы и ссылки на своих местах." : GROUPS[f.group].hint;
 }
 function openExport() {
   if (!doc) return;
@@ -1809,10 +1820,11 @@ function openExport() {
 exportDlg.addEventListener("click", (e) => {
   const b = (e.target as HTMLElement).closest<HTMLElement>("button[data-v]");
   if (!b) return;
-  const box = b.closest<HTMLElement>("#exportFormats, #exportPages, #exportDpi");
+  const box = b.closest<HTMLElement>("#exportFormats, #exportPages, #exportDpi, #exportMode");
   if (box?.id === "exportFormats") exp.fmt = b.dataset.v!;
   else if (box?.id === "exportPages") { exp.pages = b.dataset.v!; if (exp.pages === "range") queueMicrotask(() => $("exportRange").focus()); }
   else if (box?.id === "exportDpi") exp.dpi = +b.dataset.v!;
+  else if (box?.id === "exportMode") exp.mode = b.dataset.v!;
   renderExport();
 });
 // двойной щелчок по формату — сразу экспорт
@@ -1827,7 +1839,7 @@ $("exportGo").addEventListener("click", (e) => {
 $("exportRange").addEventListener("input", () => $("exportRange").classList.remove("bad"));
 exportDlg.addEventListener("close", async () => {
   if (exportDlg.returnValue !== "ok" || !doc) return;
-  try { localStorage.setItem("as-pdf.export", JSON.stringify({ fmt: exp.fmt, dpi: exp.dpi })); } catch { /* не запомним */ }
+  try { localStorage.setItem("as-pdf.export", JSON.stringify({ fmt: exp.fmt, dpi: exp.dpi, mode: exp.mode })); } catch { /* не запомним */ }
   const f = FORMATS.find((x) => x.id === exp.fmt) ?? FORMATS[0];
   const list = exp.pages === "current" ? [viewer.currentPageNumber]
     : exp.pages === "range" ? parseRange($<HTMLInputElement>("exportRange").value, doc.numPages) ?? []
@@ -1840,15 +1852,22 @@ exportDlg.addEventListener("close", async () => {
       out = f.id === "tiff"
         ? { blob: await fmt.toTiff(doc, list, exp.dpi, step), name: `${base}.tiff` }
         : await fmt.toImages(doc, list, baseName(fileName), f.id as fmt.ImageKind, exp.dpi, step);
-    } else if (f.id === "docx" || f.id === "html") {
+    } else if (f.id === "docx" || f.id === "odt" || f.id === "html") {
       // с вёрсткой: свой экземпляр pdf.js по текущим байтам (с пометками) — ему нужны имена шрифтов
       const own = await openPdfJs(await currentBytes(), true).promise;
       try {
         const { readLayout, layoutHasContent } = await import("./layout");
-        const { toDocxLayout, toHtmlLayout } = await import("./rich");
-        const lay = await readLayout(own, list, progress("Переношу текст и картинки"));
+        const { DOCX_MIME, exactFiles, toHtmlLayout } = await import("./rich");
+        const edit = f.id !== "html" && exp.mode === "edit";
+        const lay = await readLayout(own, list, progress("Переношу текст и картинки"), true, edit);
         if (!layoutHasContent(lay)) return toast("На этих страницах нечего переносить", true);
-        out = { blob: f.id === "docx" ? toDocxLayout(lay) : toHtmlLayout(lay, baseName(fileName)), name: `${base}.${f.ext}` };
+        let blob: Blob;
+        if (f.id === "html") blob = toHtmlLayout(lay, baseName(fileName));
+        else {
+          const files = edit ? (await import("./flow")).flowFiles(lay) : exactFiles(lay);
+          blob = f.id === "odt" ? (await import("./odt")).toOdt(files) : (await import("./zip")).zip(files, DOCX_MIME);
+        }
+        out = { blob, name: `${base}.${f.ext}` };
       } finally {
         await own.loadingTask.destroy();
       }
@@ -1868,7 +1887,7 @@ exportDlg.addEventListener("close", async () => {
     } else {
       const text = await fmt.readPages(doc, list, progress("Извлекаю текст"));
       if (!fmt.hasText(text)) return toast("На этих страницах нет текста — это скан. Сначала распознайте текст (кнопка OCR)", true);
-      const blob = { odt: fmt.toOdt, rtf: fmt.toRtf, md: fmt.toMarkdown, txt: fmt.toTxt}[f.id]!(text);
+      const blob = { rtf: fmt.toRtf, md: fmt.toMarkdown, txt: fmt.toTxt}[f.id]!(text);
       out = { blob, name: `${base}.${f.ext}` };
     }
     busy(null);
