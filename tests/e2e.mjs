@@ -949,7 +949,8 @@ try {
     // надпись: шрифт и жирный выбираются до щелчка — новая надпись сразу ими
     await page.click('[data-tool="freetext"]');
     await page.select("#ftFont", "Times New Roman");
-    if (!(await page.$eval("#ftBold", (b) => b.classList.contains("on")))) await page.click("#ftBold");
+    // панель может ещё выезжать (медленный компьютер) — щёлкаем, пока «Ж» не нажмётся
+    for (let i = 0; i < 5 && !(await page.$eval("#ftBold", (b) => b.classList.contains("on"))); i++) { await page.click("#ftBold"); await new Promise((r) => setTimeout(r, 300)); }
     const box = await page.$eval(".page[data-page-number='1']", (p) => { const r = p.getBoundingClientRect(); return { x: r.x, y: r.y }; });
     await page.mouse.click(box.x + 300, box.y + 420);
     await page.waitForSelector(".freeTextEditor .internal", { timeout: 5000 });
