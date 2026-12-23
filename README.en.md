@@ -24,14 +24,17 @@ The interface and documentation are in Russian. The app was built for an office 
 - **OCR for scans** in Russian, Kazakh and English. It runs in the background and works offline (Tesseract).
 - **Annotations:** highlights, text boxes (font, bold, italic), drawings, comments with author and date, signatures and stamps.
 - **Editing:**
-  - change text directly in the PDF and fill in forms;
+  - change text directly in the PDF, a whole paragraph with line wrapping or a single line;
+  - replace, move, resize, remove and extract images;
+  - fill in forms and create form fields (blanks and empty cells can be detected automatically);
   - rotate, delete, reorder, extract and insert pages;
   - merge files, or split them by N pages or by bookmarks.
 - **Redaction:** text under a box is removed from the file, not just covered. Cover it in black or with the background: a smart fill continues the surrounding colour, gradient and scan grain.
 - **Self-check:** the app verifies its own file against a fingerprint sealed at build time, in the background; if the file was modified, document access is blocked.
 - **Saving:** autosave, previous versions for 14 days, and crash recovery.
 - **Export to 12 formats:** Word, OpenDocument and HTML with the original layout (fonts, colours, every image separately, real tables) — either an exact copy or an easy-to-edit document with real paragraphs, lists and headers; RTF, Markdown, TXT, Excel, CSV, PNG, JPG, WebP and multi-page TIFF.
-- **Digital signatures:** who signed and when, and whether the document changed afterwards (RSA, ECDSA; GOST if a crypto provider is installed).
+- **Digital signatures:** sign with a Windows certificate (inside the PDF or as a separate .sig), and check who signed and when, and whether the document changed afterwards (RSA, ECDSA; GOST if a crypto provider is installed).
+- **Archiving:** save as PDF/A-2b, checked with the veraPDF validator.
 - **Intranet site:** `docker build -t lumen-pdf . && docker run -p 8080:8080 lumen-pdf`; documents never leave the browser.
 - **Also:** Word and Excel to PDF (using the installed Office or LibreOffice), form filling from an Excel sheet, search across PDFs in a folder, tabs in separate windows, group policies, version comparison, compression, batch processing and a custom print dialog.
 

@@ -322,7 +322,9 @@ export function exactFiles(pages: PageLayout[]) {
       if (many) {
         const rest = left(b.rows[1]);
         const maxRight = Math.max(...b.rows.map(right));
-        const justify = b.rows.slice(0, -1).every((r) => right(r) >= maxRight - r.size * 0.6);
+        const justify = b.rows.slice(0, -1).every((r) => right(r) >= maxRight - r.size * 0.6)
+          // из двух строк первая почти всегда длиннее: по ширине — только если она доходит до правого края текста страницы
+          && (b.rows.length > 2 || maxRight > Math.max(...page.rows.map(right)) - r0.size * 0.6);
         const fl = (r0.mark?.x0 ?? left(r0)) - rest;
         if (r0.mark) pPr = `<w:tabs><w:tab w:val="left" w:pos="${tw(left(r0))}"/></w:tabs>` + pPr;
         // по ширине — ровно до края строк PDF; иначе с запасом, чтобы Word не перенёс последнее слово

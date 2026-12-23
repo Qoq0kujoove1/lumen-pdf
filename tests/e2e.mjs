@@ -5,6 +5,7 @@ import { PDFDocument, PDFName } from "pdf-lib";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 
 const URL_ = process.argv[2] || "http://localhost:5180/";
@@ -521,6 +522,7 @@ try {
   await step("правка текста: заменить строку и удалить строку", async () => {
     await open("ru-text.pdf");
     await page.click('[data-tool="edittext"]');
+    await page.click('#etWhole [data-v="line"]');
     // как человек: ведём мышь по странице сверху вниз, пока подсказка не покажет нужную строку, и щёлкаем
     const clickLine = async (prefix) => {
       const pg = await page.$eval(".page[data-page-number='1']", (e) => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; });
@@ -1249,6 +1251,189 @@ try {
     await page.reload({ waitUntil: "networkidle0" });
     await open("ru-text.pdf");
     assert.ok(await page.$eval("#tabNext", (e) => e.hidden) && await page.$eval("#tabAllWrap", (e) => e.hidden));
+  });
+
+  // место на странице в точках экрана по координатам PDF
+  const at = (x, y, n = 1) => page.evaluate((x, y, n) => {
+    const p = document.querySelector(`.page[data-page-number="${n}"]`), r = p.getBoundingClientRect(), k = r.width / 595.3;
+    return { x: r.x + x * k, y: r.y + r.height - y * k };
+  }, x, y, n);
+  const toast = (t) => page.waitForFunction((t) => document.getElementById("toast").textContent === t, { timeout: 30000 }, t);
+  const pageText = (bytes) => page.evaluate(async (b) => { const k = await import("/tests/kit.ts"); return k.paragraphs(k.pageLines(await (await (await k.open(Uint8Array.from(b))).getPage(1)).getTextContent(), 1, true)).map((p) => p.text); }, Array.from(bytes));
+
+  await step("правка абзаца целиком: перенос строк, жирный, ссылка и сноска на месте", async () => {
+    await open("office-contract.pdf");
+    await page.click('[data-tool="edittext"]');
+    await page.click('#etWhole [data-v="para"]');
+    const p = await page.evaluate(async (b) => { const k = await import("/tests/kit.ts"); const x = k.paragraphs(k.pageLines(await (await (await k.open(Uint8Array.from(b))).getPage(1)).getTextContent(), 1, true)).find((p) => p.text.startsWith("1.2.")); return { rect: x.rect, n: x.lines.length, align: x.align }; }, Array.from(readFileSync(fx("office-contract.pdf"))));
+    assert.deepEqual([p.n, p.align], [3, "justify"]);
+    const c = await at(300, (p.rect[1] + p.rect[3]) / 2);
+    await page.mouse.move(c.x, c.y);
+    await page.waitForSelector(".textEditHover");
+    await page.mouse.click(c.x, c.y);
+    await page.waitForSelector(".textEditBox textarea");
+    assert.match(await page.$eval(".textEditBox textarea", (t) => t.value), /^1\.2\. Наименование.*example\.com\/price\.$/);
+    await shot("40-paragraph");
+    await page.$eval(".textEditBox textarea", (t) => { t.value = t.value.replace("Действующий", "Утверждённый и действующий в настоящее время"); });
+    await page.keyboard.press("Enter");
+    await toast("Текст изменён");
+    await page.click("#saveBtn");
+    const s = await saved(), texts = await pageText(s.bytes);
+    assert.ok(texts.some((t) => /^1\.2\. Наименование.*Утверждённый и действующий в настоящее время прайс-лист опубликован на сайте example\.com\/price\.$/.test(t)), texts.join("\n"));
+    assert.ok(texts.some((t) => t.startsWith("1.1. Поставщик обязуется") && t.endsWith("установленные Сторонами.")), "соседний абзац задет");
+    const pdf = await PDFDocument.load(s.bytes), fonts = pdf.getPage(0).node.Resources().lookup(PDFName.of("Font"));
+    assert.ok(fonts.keys().map((k) => String(fonts.lookup(k).get(PDFName.of("BaseFont")))).filter((n) => /Bold/.test(n)).length, "жирный потерян");
+    await page.waitForSelector(".page[data-page-number='1'] .textLayer span");
+    await shot("41-paragraph-done");
+    await page.click('[data-tool="none"]');
+  });
+
+  await step("Excel: оформление, числа и даты, таблица на три страницы — одним листом", async () => {
+    await open("office-list.pdf");
+    const xl = await page.evaluate(async (b) => {
+      const k = await import("/tests/kit.ts"), { toXlsxStyled, buildSheets } = await import("/src/excel.ts");
+      const lay = await k.layoutPages(Uint8Array.from(b)), s = buildSheets(lay);
+      return { sheets: s.map((x) => [x.name, x.rows.length, x.widths.length]), head: s[0].rows[1].map((c) => [c.text, c.style.bold, c.style.fill]), heads: s[0].rows.filter((r) => r[0]?.text === "№").length, xml: await (toXlsxStyled(lay)).text() };
+    }, Array.from(readFileSync(fx("office-list.pdf"))));
+    assert.deepEqual(xl.sheets, [["Стр. 1–3", 98, 7]]);
+    assert.equal(xl.heads, 1, "шапка повторяется");
+    assert.deepEqual(xl.head[1], ["Наименование", true, "DCE4F5"]);
+    assert.match(xl.xml, /formatCode="dd\.mm\.yyyy"/);
+    assert.match(xl.xml, /<c r="E3" s="\d+"><v>2375\.5<\/v>/);
+    assert.match(xl.xml, /Print_Titles/);
+  });
+
+  await step("скан с печатью: жирный, засечки, печать, подпись и фото — отдельными картинками", async () => {
+    const r = await page.evaluate(async (b) => { const k = await import("/tests/kit.ts"); return k.ocrScore(Uint8Array.from(b), 1.5, true); }, Array.from(readFileSync(fx("office-contract.pdf"))));
+    assert.ok(r.lost.length / r.total < 0.12, `потеряно слов: ${r.lost.length} из ${r.total}: ${r.lost}`);
+    const [have, want] = r.style.bold.split("/").map(Number);
+    assert.ok(have / want > 0.7 && r.style.wrong.length < 4, `жирный ${r.style.bold}, лишние: ${r.style.wrong}`);
+    assert.ok(r.style.fonts.includes("Times New Roman"), String(r.style.fonts));
+    const near = (x, y) => r.style.pictures.some(([a, b, w, h]) => x > a && x < a + w && y > b && y < b + h);
+    assert.ok(near(190, 640) && near(485, 740), `печать и фото: ${JSON.stringify(r.style.pictures)}`);
+  });
+
+  await step("картинки в документе: передвинуть, заменить, сохранить, удалить", async () => {
+    await open("layout.pdf");
+    const tool = async () => { await page.click("#insertBtn"); await page.click('[data-insert="picture"]'); await page.waitForSelector(".pictureLayer .objBox"); };
+    const boxes = () => page.$$eval(".pictureLayer .objBox", (l) => l.map((b) => { const r = b.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round); }));
+    await tool();
+    const before = await boxes();
+    assert.ok(before.length >= 2, `картинок: ${before.length}`);
+    const i = before.reduce((m, b, k) => (b[2] * b[3] > before[m][2] * before[m][3] ? k : m), 0), [x, y, w, h] = before[i];
+    await page.mouse.click(x + w / 2, y + h / 2);
+    await page.waitForSelector(".pictureLayer .objBox.sel");
+    await shot("42-pictures");
+    await page.click("#picSave");
+    const one = await saved();
+    assert.match(one.name, /картинка \d+ \(стр\. 1\)\.(png|jpg)$/);
+    assert.ok(one.bytes.length > 500 && (one.bytes[0] === 0x89 || one.bytes[0] === 0xff));
+    await page.mouse.move(x + w / 2, y + h / 2); await page.mouse.down(); await page.mouse.move(x + w / 2 + 30, y + h / 2 + 10); await page.mouse.move(x + w / 2 + 60, y + h / 2 + 20); await page.mouse.up();
+    await toast("Картинка изменена");
+    await page.waitForSelector(".pictureLayer .objBox");
+    const moved = await boxes();
+    assert.ok(moved.some((b) => Math.abs(b[0] - x - 60) < 3 && Math.abs(b[1] - y - 20) < 3 && Math.abs(b[2] - w) < 3), JSON.stringify([before, moved]));
+    await page.mouse.click(x + w / 2 + 60, y + h / 2 + 20);
+    await page.waitForSelector(".pictureLayer .objBox.sel");
+    await (await page.$("#picInput")).uploadFile(fileURLToPath(new URL("../docs/logo.png", import.meta.url)));
+    await toast("Картинка заменена");
+    await page.waitForSelector(".pictureLayer .objBox");
+    await new Promise((r) => setTimeout(r, 500));
+    await shot("43-picture-replaced");
+    await page.mouse.click(x + w / 2 + 60, y + h / 2 + 20);
+    await page.waitForSelector(".pictureLayer .objBox.sel");
+    await page.keyboard.press("Delete");
+    await toast("Картинка удалена");
+    await page.waitForFunction((n) => document.querySelectorAll(".pictureLayer .objBox").length === n, { timeout: 10000 }, before.length - 1);
+    await page.click("#saveBtn");
+    const s = await saved();
+    assert.equal((await pageText(s.bytes)).join("\n"), (await pageText(readFileSync(fx("layout.pdf")))).join("\n"), "текст не должен меняться");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.$(".pictureLayer"), null);
+  });
+
+  await step("поля бланка: нарисовать, назвать, найти места, заполнить", async () => {
+    await open("blank.pdf");
+    await page.click("#insertBtn"); await page.click('[data-insert="fields"]');
+    await page.waitForSelector(".fieldLayer");
+    await page.click("#fldFind");
+    await page.waitForFunction(() => document.getElementById("toast").textContent.startsWith("Добавлено полей"), { timeout: 30000 });
+    await page.waitForFunction(() => document.querySelectorAll(".fieldLayer .objBox").length >= 6, { timeout: 10000 });
+    const names = await page.$$eval(".fieldLayer .objBox", (l) => l.map((b) => b.title));
+    for (const n of ["Фамилия, имя, отчество — строка", "Дата рождения — строка", "Телефон — строка", "Должность — строка", "Согласен на обработку данных — галочка"]) assert.ok(names.includes(n), `${n} нет среди: ${names.join(" | ")}`);
+    await page.click('#fldKind [data-v="list"]');
+    const a = await at(100, 540), b = await at(260, 520);
+    await page.mouse.move(a.x, a.y); await page.mouse.down(); await page.mouse.move(b.x - 5, b.y - 5); await page.mouse.move(b.x, b.y); await page.mouse.up();
+    await toast("Поле добавлено");
+    await page.waitForSelector("#fldEdit:not([hidden])");
+    await page.$eval("#fldOptions", (i) => { i.value = "Алматы; Астана; Шымкент"; i.dispatchEvent(new Event("change")); });
+    await toast("Список изменён");
+    await page.waitForSelector("#fldEdit:not([hidden])");
+    await page.$eval("#fldName", (i) => { i.value = "Город"; i.dispatchEvent(new Event("change")); });
+    await toast("Поле переименовано");
+    await page.waitForSelector("#fldEdit:not([hidden])");
+    await shot("44-fields");
+    await page.click("#saveBtn");
+    const form = (await PDFDocument.load((await saved()).bytes)).getForm();
+    assert.deepEqual(form.getDropdown("Город").getOptions(), ["Алматы", "Астана", "Шымкент"]);
+    assert.ok(form.getTextField("Телефон") && form.getCheckBox("Согласен на обработку данных"));
+    await page.click('#fldDelete');
+    await toast("Поле удалено");
+    await page.keyboard.press("Escape");
+    // поля живые: заполняются прямо в просмотре
+    await page.waitForSelector('.annotationLayer input[name="Телефон"]');
+  });
+
+  await step("подписание: подпись внутри PDF, вторая не ломает первую, правка видна", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs"), { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "lumen-e2e-sign-")), ssl = (...a) => execFileSync("openssl", a, { cwd: dir, stdio: "pipe", env: { ...process.env, MSYS_NO_PATHCONV: "1" } });
+    try {
+      ssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "k.pem", "-out", "c.pem", "-days", "2", "-subj", "/CN=Test Signer/O=Example");
+      await page.exposeFunction("cmsSign", (b64) => { writeFileSync(join(dir, "d.bin"), Buffer.from(b64, "base64")); ssl("cms", "-sign", "-binary", "-in", "d.bin", "-signer", "c.pem", "-inkey", "k.pem", "-outform", "DER", "-out", "s.der", "-md", "sha256", "-nosmimecap"); return readFileSync(join(dir, "s.der")).toString("base64"); });
+      // три вида файлов: обычная таблица объектов, таблица потоком, бланк с полями
+      for (const f of ["signed.pdf", "ru-text.pdf", "layout.pdf", "form.pdf"]) {
+        const r = await page.evaluate(async (b, f) => {
+          const { signPdf } = await import("/src/sign.ts"), { checkSignatures } = await import("/src/sigcheck.ts"), k = await import("/tests/kit.ts");
+          const cert = { id: "", name: "Иванов Иван Иванович", org: "ООО «Пример»", issuer: "УЦ", serial: "01AB", from: Date.now(), to: Date.now() + 3e10, gost: false };
+          const signer = async (d) => { let s = ""; for (let i = 0; i < d.length; i += 8192) s += String.fromCharCode(...d.subarray(i, i + 8192)); return Uint8Array.from(atob(await window.cmsSign(btoa(s))), (c) => c.charCodeAt(0)); };
+          const load = async () => null, src = Uint8Array.from(b);
+          const one = await signPdf(src, cert, signer, { reason: "Утверждаю", mark: { page: 0, rect: [340, 30, 566, 102] }, load });
+          const two = await signPdf(one, { ...cert, name: "Петрова Анна" }, signer, { load });
+          const brief = async (x) => (await checkSignatures(x)).map((s) => [s.signer || s.error, s.integrity, s.signature, s.wholeFile, s.reason]);
+          const spoiled = two.slice(); spoiled[40] ^= 1;
+          const doc = await k.open(two), text = (await (await doc.getPage(1)).getTextContent()).items.length;
+          return { prefix: src.every((v, i) => one[i] === v), one: await brief(one), two: await brief(two), bad: (await checkSignatures(spoiled)).at(-1)?.integrity, text, file: f === "layout.pdf" ? Array.from(two) : null };
+        }, Array.from(readFileSync(fx(f))), f);
+        const was = f === "signed.pdf" ? 1 : 0;
+        assert.ok(r.prefix, `${f}: исходные байты изменены`);
+        assert.equal(r.one.length, was + 1, f);
+        assert.deepEqual(r.one[was].slice(1), ["ok", "ok", true, "Утверждаю"], `${f}: ${JSON.stringify(r.one)}`);
+        assert.equal(r.two.length, was + 2, f);
+        assert.ok(r.two.every((s) => s[1] === "ok" && s[2] === "ok"), `${f}: ${JSON.stringify(r.two)}`);
+        assert.equal(r.bad, "bad", f);
+        if (r.file) { writeFileSync(join(SHOTS, "signed-layout.pdf"), Buffer.from(r.file)); await (await page.$("#fileInput")).uploadFile(join(SHOTS, "signed-layout.pdf")); await page.waitForSelector("#sigBanner:not([hidden])"); await new Promise((q) => setTimeout(q, 1200)); await shot("45-signed"); }
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  await step("PDF/A: признак, профиль цвета, все шрифты внутри; страница с чужим шрифтом — картинкой с текстом", async () => {
+    await open("form.pdf");
+    const go = async () => { await page.click("#exportBtn"); await page.click('[data-export="pdfa"]'); await page.waitForFunction(() => window.__saved, { timeout: 60000 }); return saved(); };
+    const s = await go();
+    assert.equal(s.name, "form (PDF-A).pdf");
+    const pdf = await PDFDocument.load(s.bytes), raw = Buffer.from(s.bytes).toString("latin1");
+    assert.match(raw, /<pdfaid:part>2<\/pdfaid:part><pdfaid:conformance>B/);
+    assert.ok(pdf.catalog.has(PDFName.of("OutputIntents")));
+    for (const [, o] of pdf.context.enumerateIndirectObjects()) if (o.get?.(PDFName.of("Type")) === PDFName.of("Font") && o.has(PDFName.of("FirstChar"))) assert.ok(o.lookup(PDFName.of("FontDescriptor")).has(PDFName.of("FontFile2")), "шрифт не вложен");
+    const e = await PDFDocument.create(), pg = e.addPage([420, 200]);
+    pg.drawText("Hello archive", { x: 40, y: 130, size: 28, font: await e.embedFont("Helvetica") });
+    pg.drawText("αβγ", { x: 40, y: 60, size: 28, font: await e.embedFont("Symbol") });
+    const path = join(SHOTS, "symbol.pdf");
+    writeFileSync(path, await e.save());
+    await (await page.$("#fileInput")).uploadFile(path);
+    await page.waitForFunction(() => document.getElementById("docTitle").textContent === "symbol.pdf");
+    const t = await go();
+    assert.match((await pageText(t.bytes)).join(" "), /Hello archive/, "текст страницы-картинки не распознан");
   });
 
   await step("подсказки у пометок по-русски", async () => {

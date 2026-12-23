@@ -105,10 +105,6 @@ export async function readPages(doc: PDFDocumentProxy, pages: number[], onProgre
 
 export const hasText = (pages: PageText[]) => pages.some((p) => p.blocks.length);
 
-const XML_ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
-// управляющие символы в XML запрещены — Word и LibreOffice откажутся открывать файл
-const esc = (s: string) => s.replace(/[&<>"]/g, (c) => XML_ESC[c]).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g, "");
-const XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`;
 
 // ---------- Простой текст и разметка ----------
 export const toTxt = (pages: PageText[]) =>
@@ -146,42 +142,6 @@ export function asNumber(s: string): number | null {
   if (/\s/.test(s.trim()) && !/^-?\d{1,3}([\s ]\d{3})+([.,]\d+)?$/.test(s.trim())) return null; // «15 3» — не число
   return Number(t.replace(",", "."));
 }
-const colName = (i: number) => { let s = ""; for (i++; i; i = Math.floor((i - 1) / 26)) s = String.fromCharCode(65 + ((i - 1) % 26)) + s; return s; };
-
-export function toXlsx(pages: PageText[]) {
-  // каждая страница — свой лист; если страниц очень много — всё на одном листе, между страницами пустая строка
-  let offset = 0;
-  const sheets = pages.length <= 100
-    ? pages.map((p, i) => ({ name: `Стр. ${i + 1}`, rows: p.rows, merges: p.merges ?? [] }))
-    : [{
-      name: "Документ",
-      rows: pages.flatMap((p) => [...p.rows, []]),
-      merges: pages.flatMap((p) => { const m = (p.merges ?? []).map(([a, b, c, d]) => [a + offset, b, c + offset, d] as [number, number, number, number]); offset += p.rows.length + 1; return m; }),
-    }];
-  const sheetXml = (rows: string[][], merges: [number, number, number, number][]) => {
-    const widths = new Map<number, number>();
-    const data = rows.map((r, ri) => `<row r="${ri + 1}">${r.map((v, ci) => {
-      widths.set(ci, Math.max(widths.get(ci) ?? 8, Math.min(60, v.length + 2)));
-      const ref = `${colName(ci)}${ri + 1}`;
-      const num = asNumber(v);
-      return num !== null ? `<c r="${ref}"><v>${num}</v></c>` : `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${esc(v)}</t></is></c>`;
-    }).join("")}</row>`).join("");
-    const cols = widths.size ? `<cols>${[...widths].sort((a, b) => a[0] - b[0]).map(([i, w]) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join("")}</cols>` : "";
-    const merged = merges.length ? `<mergeCells count="${merges.length}">${merges.map(([r0, c0, r1, c1]) => `<mergeCell ref="${colName(c0)}${r0 + 1}:${colName(c1)}${r1 + 1}"/>`).join("")}</mergeCells>` : "";
-    return `${XML}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${cols}<sheetData>${data}</sheetData>${merged}</worksheet>`;
-  };
-  const OD = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-  const R = `xmlns="http://schemas.openxmlformats.org/package/2006/relationships"`;
-  return zip([
-    { name: "[Content_Types].xml", data: `${XML}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}</Types>` },
-    { name: "_rels/.rels", data: `${XML}<Relationships ${R}><Relationship Id="rId1" Type="${OD}/officeDocument" Target="xl/workbook.xml"/></Relationships>` },
-    { name: "xl/workbook.xml", data: `${XML}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${OD}"><sheets>${sheets.map((s, i) => `<sheet name="${esc(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>` },
-    { name: "xl/_rels/workbook.xml.rels", data: `${XML}<Relationships ${R}>${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${OD}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}<Relationship Id="rIdS" Type="${OD}/styles" Target="styles.xml"/></Relationships>` },
-    { name: "xl/styles.xml", data: `${XML}<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>` },
-    ...sheets.map((s, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, data: sheetXml(s.rows, s.merges) })),
-  ], "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-}
-
 /** CSV для русского Excel: разделитель «;», UTF-8 с BOM (иначе кириллица превращается в кракозябры). */
 export function toCsv(pages: PageText[]) {
   const cell = (v: string) => (/[;"\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);

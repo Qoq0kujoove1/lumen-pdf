@@ -10,4 +10,6 @@ export const maxCanvasPixels = lowMemory ? 8 * 1024 * 1024 : 2 ** 25;
 export const historyBudget = (lowMemory ? 60 : 150) * 1024 * 1024;
 /** Разрешение снимков страниц для распознавания и печати. */
 export const ocrDpi = lowMemory ? 250 : 300;
+/** Сколько страниц распознавать одновременно: каждая — ещё ~300 МБ. */
+export const ocrWorkers = lowMemory || (navigator.hardwareConcurrency ?? 2) < 4 ? 1 : 2;
 export const printDpi = lowMemory ? 150 : 200;

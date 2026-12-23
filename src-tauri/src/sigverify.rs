@@ -32,7 +32,7 @@ pub fn verify(sig: &[u8], data: &[u8], signed_at_ms: Option<i64>) -> Verdict {
     let r = unsafe { CryptVerifyDetachedMessageSignature(&para, 0, sig, 1, &data.as_ptr(), &(data.len() as u32), Some(&mut cert)) };
     match r {
         Ok(()) => out.signature = "ok",
-        Err(e) if e.code() == CRYPT_E_HASH_VALUE || e.code() == NTE_BAD_SIGNATURE || e.code() == CRYPT_E_SIGNER_NOT_FOUND => out.signature = "bad",
+        Err(e) if e.code() == CRYPT_E_HASH_VALUE || e.code() == NTE_BAD_SIGNATURE || e.code() == CRYPT_E_SIGNER_NOT_FOUND || e.code().0 as u32 == 0xC000_A000 /* STATUS_INVALID_SIGNATURE — подпись без атрибутов */ => out.signature = "bad",
         Err(_) => {} // неизвестный алгоритм или нет криптопровайдера
     }
     if cert.is_null() {

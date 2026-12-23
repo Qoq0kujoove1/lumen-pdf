@@ -10,8 +10,8 @@ export const open = (data: Uint8Array, password?: string, extra: object = {}) =>
 export { applyRedactions, findBoxes } from "../src/redact";
 export { PDFDocument, PDFName, PDFRawStream } from "pdf-lib";
 export { remove as removePages } from "../src/pages";
-export { replaceText } from "../src/textedit";
-export { pageLines } from "../src/lines";
+export { replaceText, replaceParagraph } from "../src/textedit";
+export { pageLines, paragraphs } from "../src/lines";
 export { ocr } from "../src/ocr";
 
 /** Экспорт с вёрсткой, как в программе, — для tests/layout-accuracy.mjs. */
@@ -92,6 +92,13 @@ export async function compareDocs(a: Uint8Array, b: Uint8Array, pics: boolean) {
 }
 
 /** Разбор страниц как есть — посмотреть, что программа увидела в документе. */
+/** Все страницы для Excel (без картинок). */
+export async function layoutPages(bytes: Uint8Array) {
+  const doc = await open(bytes, undefined, { fontExtraProperties: true, disableWorkerRendering: true });
+  const { readLayout } = await import("../src/layout");
+  return readLayout(doc, Array.from({ length: doc.numPages }, (_, i) => i + 1), () => {}, false);
+}
+
 export async function layoutOf(bytes: Uint8Array) {
   const doc = await open(bytes, undefined, { disableWorkerRendering: true, fontExtraProperties: true });
   const { readLayout } = await import("../src/layout");
@@ -99,12 +106,23 @@ export async function layoutOf(bytes: Uint8Array) {
 }
 
 /** Скан: первая страница документа картинкой 200 dpi с наклоном angle (градусы) и лёгким шумом. */
-export async function scanOf(bytes: Uint8Array, angle: number, n = 1) {
+export async function scanOf(bytes: Uint8Array, angle: number, n = 1, extras = false) {
   const { PDFDocument } = await import("pdf-lib");
   const doc = await open(bytes), page = await doc.getPage(n), vp = page.getViewport({ scale: 200 / 72 });
   const c = document.createElement("canvas");
   [c.width, c.height] = [vp.width, vp.height];
   await page.render({ canvas: c, canvasContext: c.getContext("2d")!, viewport: vp }).promise;
+  if (extras) { // печать поверх текста, подпись от руки и фотография
+    const k = c.getContext("2d")!, u = 200 / 72;
+    k.save(); k.scale(u, u); k.strokeStyle = k.fillStyle = "#2b47b8"; k.lineWidth = 2;
+    for (const r of [46, 34]) { k.beginPath(); k.arc(190, 640, r, 0, 7); k.stroke(); }
+    k.font = "bold 9px Arial"; k.textAlign = "center";
+    for (let i = 0; i < 22; i++) { k.save(); k.translate(190, 640); k.rotate((i / 22) * 6.28); k.fillText("ОБЩЕСТВО ПРИМЕР АЛМАТЫ"[i], 0, -37); k.restore(); }
+    k.fillText("ДЛЯ", 190, 636); k.fillText("ДОКУМЕНТОВ", 190, 648);
+    k.beginPath(); k.lineWidth = 1.4; k.moveTo(330, 650); k.bezierCurveTo(350, 590, 360, 690, 378, 640); k.bezierCurveTo(390, 610, 395, 670, 430, 632); k.stroke();
+    const g2 = k.createLinearGradient(430, 700, 540, 780); g2.addColorStop(0, "#27506b"); g2.addColorStop(0.5, "#8a6a3c"); g2.addColorStop(1, "#3f6b35");
+    k.fillStyle = g2; k.fillRect(430, 700, 110, 80); k.restore();
+  }
   const o = document.createElement("canvas");
   [o.width, o.height] = [c.width, c.height];
   const g = o.getContext("2d")!;
@@ -122,8 +140,8 @@ export async function scanOf(bytes: Uint8Array, angle: number, n = 1) {
 }
 
 /** Распознать скан с наклоном и сравнить слова с исходником: доля найденных, что потеряно, сколько таблиц увидел экспорт. */
-export async function ocrScore(bytes: Uint8Array, angle: number) {
-  const scan = await scanOf(bytes, angle);
+export async function ocrScore(bytes: Uint8Array, angle: number, extras = false) {
+  const scan = await scanOf(bytes, angle, 1, extras);
   const { ocr } = await import("../src/ocr");
   const t0 = performance.now();
   const done = await ocr(await open(scan), scan.slice(), [1], () => {}, new AbortController().signal);
@@ -135,5 +153,10 @@ export async function ocrScore(bytes: Uint8Array, angle: number) {
   for (const t of truth) { const i = pool.indexOf(t); if (i < 0) lost.push(t); else pool.splice(i, 1); }
   void doc;
   const lay = (await layoutOf(done))[0];
-  return { total: truth.length, lost, extra: pool, ms, tables: lay.tables.map((t) => [t.ys.length - 1, t.xs.length - 1]), rows: lay.rows.length, turned: lay.turned.length };
+  const text = (await layoutOf(bytes))[0].rows.flatMap((r) => r.segs.flat()), got = lay.rows.flatMap((r) => r.segs.flat());
+  // жирные слова: сколько угадано и сколько лишних
+  const bold = (l: typeof got) => l.filter((r) => r.bold).flatMap((r) => r.text.split(/\s+/)).filter((t) => /\p{L}{3}/u.test(t));
+  const [want, have] = [bold(text), bold(got)].map((l) => l.map((t) => t.replace(/ё/g, "е").replace(/Ё/g, "Е")));
+  const fonts = [...new Set(got.map((r) => r.font))];
+  return { style: { bold: `${want.filter((t) => have.includes(t)).length}/${want.length}`, wrong: have.filter((t) => !want.includes(t)), fonts, colors: [...new Set(got.map((r) => r.color))], pictures: lay.pictures.map((p) => [p.x, p.y, p.w, p.h].map(Math.round)) }, file: (globalThis as { KEEP?: boolean }).KEEP ? btoa(Array.from(done, (v) => String.fromCharCode(v)).join("")) : "", total: truth.length, lost, extra: pool, ms, tables: lay.tables.map((t) => [t.ys.length - 1, t.xs.length - 1]), rows: lay.rows.length, turned: lay.turned.length };
 }

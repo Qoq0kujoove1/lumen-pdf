@@ -22,7 +22,10 @@ import { addComment, listNotes, removeNote, type Note } from "./notes";
 import { LEVELS, compress, type Level } from "./compress";
 import { diffWords, docWords, type Hunk } from "./compare";
 import { rewriteClean } from "./clean";
-import { pageLines, type Line } from "./lines";
+import { pageLines, paragraphs, type Line, type Para } from "./lines";
+import { BoxLayer } from "./boxes";
+import type { Kind } from "./formdesign";
+import { measure, type Rect } from "./textgeom";
 import { FAMILIES, cssFamily, type TextStyle } from "./fonts";
 import { historyBudget, lowMemory, maxCanvasPixels } from "./perf";
 import { UndoHistory } from "./undo";
@@ -38,7 +41,7 @@ import { zip } from "./zip";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { adoptDraft, draftBytes, dropDraft, dropSessionDrafts, orphanDrafts, putDraft } from "./drafts";
-import { convertOffice, folderPdfs, openWindow, policies, readFileRef, takeHandoff, uid, verifySignature, type Policies } from "./platform";
+import { convertOffice, folderPdfs, openWindow, policies, readFileRef, takeHandoff, uid, signCerts, signData, verifySignature, type Policies } from "./platform";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { baseName, clearBackups, clearRecent, desktop, fileVersions, initialFiles, isImage, isPdf, openBackups, openPdfDialog, openPdfsDialog, openRecent, openUrl, pickFolder, readBytes, readRefs, readVersion, recentFiles, saveFile, saveNear, type VersionItem } from "./platform";
 
@@ -231,6 +234,9 @@ async function load(bytes: Uint8Array, name: string, opts: { page?: number; keep
   updateInfo();
   redactor.boxes = []; // прямоугольники привязаны к страницам прежнего документа
   linesCache.clear();
+  parasCache.clear();
+  picLayer.reset();
+  fldLayer.reset();
   ftStyles.clear(); // надписи прежнего документа уже записаны в файл со своим шрифтом
   closeCompare(); // и подсветка сравнения тоже
   if (!opts.keepHistory) {
@@ -782,7 +788,7 @@ async function offerDrafts() {
 }
 
 // ---------- Инструменты пометок ----------
-const TOOLS: Record<string, number> = { none: E.NONE, highlight: E.HIGHLIGHT, freetext: E.FREETEXT, ink: E.INK, stamp: E.STAMP, redact: E.NONE, comment: E.NONE, edittext: E.NONE };
+const TOOLS: Record<string, number> = { none: E.NONE, highlight: E.HIGHLIGHT, freetext: E.FREETEXT, ink: E.INK, stamp: E.STAMP, redact: E.NONE, comment: E.NONE, edittext: E.NONE, picture: E.NONE, fields: E.NONE };
 const COLORS: Record<string, { type: number; list: string[]; value: string }> = {
   highlight: { type: P.HIGHLIGHT_COLOR, list: ["#FFE45C", "#7CE38B", "#7CC4FA", "#FF8FC0", "#FF6B6B"], value: "#FFE45C" },
   freetext: { type: P.FREETEXT_COLOR, list: ["#1E2A3D", "#3A5BC0", "#B4443F", "#2B7A55", "#94621A"], value: "#1E2A3D" },
@@ -808,12 +814,14 @@ function setTool(name: string, apply = true) {
   tool = name;
   requestAnimationFrame(moveDrop); // ширина кнопок меняется: подпись видна только у выбранной
   redactor.active = name === "redact";
+  picLayer.active = name === "picture";
+  fldLayer.active = name === "fields";
   container.classList.toggle("commenting", name === "comment");
   container.classList.toggle("textediting", name === "edittext");
   if (name !== "edittext") closeTextEdit();
   if (name !== "comment") $("commentPop").hidden = true;
   $("commentAuthor").textContent = settings.author;
-  for (const b of $$<HTMLButtonElement>("#tools button[data-tool]")) b.classList.toggle("on", b.dataset.tool === name);
+  for (const b of $$<HTMLButtonElement>("#tools button[data-tool]")) b.classList.toggle("on", b.dataset.tool === (name === "picture" || name === "fields" ? "stamp" : name));
   moveDrop();
   const params = $("params");
   params.hidden = !doc || name === "none";
@@ -833,7 +841,8 @@ function moveDrop() {
   const on = $("tools").querySelector<HTMLElement>("button.on");
   const drop = $("toolDrop");
   if (!on) return;
-  drop.style.left = on.offsetLeft + "px";
+  // не offsetLeft: у кнопки с меню он считается от её обёртки
+  drop.style.left = on.getBoundingClientRect().left - $("tools").getBoundingClientRect().left - $("tools").clientLeft + "px";
   drop.style.width = on.offsetWidth + "px";
 }
 addEventListener("resize", moveDrop);
@@ -866,6 +875,7 @@ insertMenu.addEventListener("click", (e) => {
   const what = b.dataset.insert!;
   if (what === "image") pick($("stampInput") as HTMLInputElement);
   else if (what === "sign") signature();
+  else if (what === "picture" || what === "fields") setTool(what);
   else if (what.startsWith("stamp:")) placeStamp(what.slice(6));
 });
 $("stampItems").innerHTML = `<hr><small class="menu-title">Штампы</small>` +
@@ -1155,6 +1165,8 @@ function orderColumns(n: number) {
 
 // ---------- Правка текста ----------
 const linesCache = new Map<number, Promise<Line[]>>();
+const parasCache = new Map<number, Promise<Para[]>>();
+let etWhole = localStorage.getItem("as-pdf.etWhole") !== "line"; // править абзац целиком или одну строку
 const linesOf = (n: number) => {
   if (!linesCache.has(n)) linesCache.set(n, doc!.getPage(n).then(async (p) => pageLines(await p.getTextContent(), n)));
   return linesCache.get(n)!;
@@ -1176,11 +1188,12 @@ async function lineAt(e: MouseEvent) {
   const vp = viewer.getPageView(n - 1).viewport;
   const r = pageDiv.getBoundingClientRect();
   const [x, y] = vp.convertToPdfPoint((e.clientX - r.left) * (vp.width / r.width), (e.clientY - r.top) * (vp.height / r.height));
-  const line = (await linesOf(n)).find((l) => x >= l.rect[0] - 2 && x <= l.rect[2] + 2 && y >= l.rect[1] - 1 && y <= l.rect[3] + 1);
+  if (etWhole && !parasCache.has(n)) parasCache.set(n, doc.getPage(n).then(async (p) => paragraphs(pageLines(await p.getTextContent(), n, true))));
+  const line: Line | Para | undefined = (await (etWhole ? parasCache.get(n)! : linesOf(n))).find((l) => x >= l.rect[0] - 2 && x <= l.rect[2] + 2 && y >= l.rect[1] - 1 && y <= l.rect[3] + 1);
   return line ? { line, pageDiv } : null;
 }
 let hoverEl: HTMLElement | null = null;
-let editing: { line: Line; box: HTMLElement } | null = null;
+let editing: { line: Line | Para; box: HTMLElement } | null = null;
 // оформление строки в панели «Изменить текст»: etFrom — как было у строки, et — как выбрано
 type EtStyle = { family: string; size: number; bold: boolean; italic: boolean };
 let etFrom: EtStyle = { family: "", size: 12, bold: false, italic: false };
@@ -1190,20 +1203,34 @@ function renderEt() {
   $<HTMLInputElement>("etSize").value = String(et.size);
   $("etBold").classList.toggle("on", et.bold);
   $("etItalic").classList.toggle("on", et.italic);
-  const input = editing?.box.querySelector("input");
+  const input = editing?.box.querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea");
   if (!input || !editing) return;
   const k = parseFloat(input.dataset.k!);
   const family = et.family ? cssFamily(et.family) : editing.line.serif ? '"Times New Roman", Times, serif' : "Arial, sans-serif";
   input.style.font = `${et.italic ? "italic " : ""}${et.bold ? 700 : 400} ${et.size * k}px ${family}`;
+  if ("lines" in editing.line && input instanceof HTMLTextAreaElement) {
+    input.style.lineHeight = `${editing.line.leading * (et.size / etFrom.size) * k}px`;
+    input.style.height = "0";
+    input.style.height = `${input.scrollHeight}px`;
+  }
 }
 function setEt(patch: Partial<EtStyle>) {
   et = { ...et, ...patch };
   renderEt();
-  editing?.box.querySelector("input")?.focus();
+  editing?.box.querySelector<HTMLElement>("input, textarea")?.focus();
 }
 $("etFont").addEventListener("change", () => setEt({ family: $<HTMLSelectElement>("etFont").value }));
 $("etSize").addEventListener("input", () => { const v = parseFloat($<HTMLInputElement>("etSize").value); if (v >= 4 && v <= 144) { et.size = v; renderEt(); } });
 $("etSize").addEventListener("keydown", (ev) => { ev.stopPropagation(); if (ev.key === "Enter") commitTextEdit(); });
+for (const b of $("etWhole").querySelectorAll<HTMLElement>("button")) {
+  b.classList.toggle("on", (b.dataset.v === "para") === etWhole);
+  b.addEventListener("click", () => {
+    closeTextEdit();
+    etWhole = b.dataset.v === "para";
+    localStorage.setItem("as-pdf.etWhole", b.dataset.v!);
+    for (const x of $("etWhole").querySelectorAll("button")) x.classList.toggle("on", x === b);
+  });
+}
 $("etBold").addEventListener("click", () => setEt({ bold: !et.bold }));
 $("etItalic").addEventListener("click", () => setEt({ italic: !et.italic }));
 container.addEventListener("mousemove", async (e) => {
@@ -1221,22 +1248,31 @@ container.addEventListener("click", async (e) => {
   const hit = await lineAt(e);
   if (hit) openTextEdit(hit.line, hit.pageDiv);
 });
-function openTextEdit(line: Line, pageDiv: HTMLElement) {
+function openTextEdit(line: Line | Para, pageDiv: HTMLElement) {
   hoverEl?.remove(); hoverEl = null;
   const box = Object.assign(document.createElement("div"), { className: "textEditBox" });
   const k = placeOnPage(box, line.page, line.rect, 1);
-  const input = Object.assign(document.createElement("input"), { value: line.text, spellcheck: true });
+  const many = "lines" in line && line.lines.length > 1;
+  const input = Object.assign(document.createElement(many ? "textarea" : "input"), { value: line.text, spellcheck: true });
   input.dataset.k = String(k);
   box.style.minWidth = box.style.width;
-  box.style.width = "auto";
-  input.style.width = `max(100%, ${input.value.length + 2}ch)`;
-  input.addEventListener("input", () => { input.style.width = `max(100%, ${input.value.length + 2}ch)`; });
-  input.addEventListener("keydown", (ev) => {
+  if (many) {
+    box.style.height = "auto";
+    if (line.align === "center" || line.align === "right") input.style.textAlign = line.align;
+    else input.style.textIndent = `${(line.first - line.rect[0]) * k}px`;
+    input.addEventListener("input", renderEt);
+  } else {
+    box.style.width = "auto";
+    input.style.width = `max(100%, ${input.value.length + 2}ch)`;
+    input.addEventListener("input", () => { input.style.width = `max(100%, ${input.value.length + 2}ch)`; });
+  }
+  input.addEventListener("keydown", (e) => {
+    const ev = e as KeyboardEvent;
     ev.stopPropagation(); // клавиши — тексту, не горячим клавишам программы
-    if (ev.key === "Enter") { ev.preventDefault(); commitTextEdit(); }
+    if (ev.key === "Enter" && !(many && ev.shiftKey)) { ev.preventDefault(); commitTextEdit(); }
     if (ev.key === "Escape") { ev.preventDefault(); closeTextEdit(); }
   });
-  box.append(input, Object.assign(document.createElement("small"), { textContent: "Enter — сохранить · Esc — отмена" }));
+  box.append(input, Object.assign(document.createElement("small"), { textContent: many ? "Enter — сохранить · Shift+Enter — новая строка · Esc — отмена" : "Enter — сохранить · Esc — отмена" }));
   pageDiv.append(box);
   editing = { line, box };
   etFrom = { family: "", size: Math.round(line.size * 2) / 2, bold: line.bold, italic: false };
@@ -1254,7 +1290,8 @@ function closeTextEdit() {
 async function commitTextEdit() {
   if (!editing) return;
   const { line, box } = editing;
-  const value = box.querySelector("input")!.value;
+  const value = box.querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea")!.value;
+  const para = "lines" in line && line.lines.length > 1 ? line : null;
   closeTextEdit();
   // оформление передаём, только если его поменяли: иначе — как у исходной строки
   const style: import("./textedit").EditStyle = {};
@@ -1262,10 +1299,177 @@ async function commitTextEdit() {
   if (et.bold !== etFrom.bold) style.bold = et.bold;
   if (et.italic !== etFrom.italic) style.italic = et.italic;
   if (et.size !== etFrom.size) style.size = et.size;
-  if (value.replace(/\s+/g, " ").trim() === line.text && !Object.keys(style).length) return; // ничего не поменяли
-  await pageOp(value.trim() ? "Текст изменён" : "Строка удалена", async (b) => (await import("./textedit")).replaceText(b, line.page - 1, line.rect, value, systemFont, style), line.page);
+  if ((para ? value.trim() : value.replace(/\s+/g, " ").trim()) === line.text && !Object.keys(style).length) return; // ничего не поменяли
+  await pageOp(value.trim() ? "Текст изменён" : para ? "Абзац удалён" : "Строка удалена", async (b) => {
+    const m = await import("./textedit");
+    return para ? m.replaceParagraph(b, line.page - 1, para, value, systemFont, style) : m.replaceText(b, line.page - 1, line.rect, value, systemFont, style);
+  }, line.page);
   setTool("edittext"); // правят обычно несколько строк подряд
 }
+
+// ---------- Картинки документа ----------
+const picLayer = new BoxLayer(viewer, container, {
+  cls: "picture", ratio: true,
+  items: async (page) => (await (await import("./pictures")).listPictures(loadedBytes, page - 1)).map((p, i) => ({ id: `${page}:${i}`, page, rect: p.rect, title: `Картинка ${p.width}×${p.height} точек. Перетащите, чтобы передвинуть, за угол — изменить размер` })),
+  onSelect: (it) => {
+    for (const id of ["picReplace", "picSave", "picDelete"]) $<HTMLButtonElement>(id).disabled = !it;
+    $("picHint").textContent = it ? "Перетащите картинку или потяните за угол" : "Щёлкните картинку на странице";
+  },
+  onChange: (it, rect) => changePicture(it.id, "Картинка изменена", { rect }),
+});
+async function changePicture(id: string, label: string, edit: import("./pictures").PictureEdit) {
+  const [page, i] = id.split(":").map(Number);
+  await pageOp(label, async (b) => (await import("./pictures")).editPicture(b, page - 1, i, edit), page);
+  setTool("picture");
+}
+$("picReplace").addEventListener("click", () => pick($("picInput") as HTMLInputElement));
+$("picInput").addEventListener("change", async () => {
+  const input = $("picInput") as HTMLInputElement, file = input.files?.[0], it = picLayer.selected;
+  input.value = "";
+  if (!file || !it) return;
+  const image = new Uint8Array(await file.arrayBuffer());
+  if (!(image[0] === 0x89 || (image[0] === 0xff && image[1] === 0xd8))) return toast("Подходят картинки PNG и JPG", true);
+  await changePicture(it.id, "Картинка заменена", { image });
+});
+$("picDelete").addEventListener("click", () => { if (picLayer.selected) void changePicture(picLayer.selected.id, "Картинка удалена", { remove: true }); });
+$("picSave").addEventListener("click", async () => {
+  const it = picLayer.selected;
+  if (!it) return;
+  busy("Сохраняю картинку…");
+  try {
+    const [page, i] = it.id.split(":").map(Number), got = await (await import("./pictures")).takePicture(loadedBytes, page - 1, i);
+    let blob: Blob;
+    if ("jpg" in got) blob = new Blob([got.jpg as BlobPart], { type: "image/jpeg" });
+    else {
+      const task = openPdfJs(got.pdf), d = await task.promise, p = await d.getPage(1), vp = p.getViewport({ scale: 1 });
+      const c = Object.assign(document.createElement("canvas"), { width: Math.round(vp.width), height: Math.round(vp.height) });
+      await p.render({ canvas: c, canvasContext: c.getContext("2d")!, viewport: vp, background: "rgba(0,0,0,0)" }).promise;
+      blob = await new Promise<Blob>((ok, no) => c.toBlob((b) => (b ? ok(b) : no(new Error("картинка не получилась"))), "image/png"));
+      c.width = c.height = 0;
+      await task.destroy();
+    }
+    const saved = await saveFile(blob, `${baseName(fileName)} — картинка ${i + 1} (стр. ${page}).${"jpg" in got ? "jpg" : "png"}`);
+    if (saved) toast("Картинка сохранена");
+  } catch (e) {
+    console.error(e);
+    toast("Не получилось сохранить картинку", true);
+  } finally {
+    busy(null);
+  }
+});
+
+// ---------- Поля бланка ----------
+let fldKind: Kind = "text";
+const FIELD_NAMES: Record<string, string> = { text: "строка", area: "много строк", check: "галочка", list: "список", other: "поле" };
+const fldInfo = new Map<string, import("./formdesign").FieldBox>();
+const fldLayer: BoxLayer = new BoxLayer(viewer, container, {
+  cls: "field", ratio: false,
+  items: async (page) => (await (await import("./formdesign")).pageFields(loadedBytes, page - 1)).map((f) => {
+    const id = `${f.widget}:${f.name}`;
+    fldInfo.set(id, f);
+    return { id, page, rect: f.rect, title: `${f.name} — ${FIELD_NAMES[f.kind]}`, label: f.kind === "check" ? "" : f.name };
+  }),
+  onSelect: (it) => {
+    const f = it && fldInfo.get(it.id);
+    $("fldEdit").hidden = !f;
+    $("fldHint").hidden = !!f;
+    if (!f) return;
+    $<HTMLInputElement>("fldName").value = f.name;
+    $<HTMLInputElement>("fldRequired").checked = f.required;
+    $("fldOptions").hidden = f.kind !== "list";
+    $<HTMLInputElement>("fldOptions").value = f.options.join("; ");
+  },
+  onChange: (it, rect) => changeFld("Поле изменено", { rect }, it),
+  onDraw: async (page, r, click) => {
+    if (fldKind === "check") { if (click) r = [r[0] - 6, r[1] - 6, r[0] + 6, r[1] + 6]; }
+    else if (click) return fldLayer.select(null);
+    await addFlds([{ page, rect: r, kind: fldKind, name: await fldLabel(page, r) }]);
+  },
+});
+/** Имя поля — по подписи слева на той же строке или над полем. */
+async function fldLabel(page: number, r: Rect) {
+  const mid = (r[1] + r[3]) / 2, ls = await linesOf(page);
+  const clean = (s: string) => s.replace(/[_.…]{2,}/g, " ").replace(/[\s:;,–—-]+$/, "").replace(/^[\s:;,.)–—-]+/, "").trim();
+  const row = ls.filter((l) => l.rect[1] - 3 < mid && l.rect[3] + 3 > mid);
+  const words = row.flatMap((l) => l.words).filter((w) => w.x < r[0] - 1).sort((a, b) => a.x - b.x);
+  const after = words.slice(words.findLastIndex((w) => /_{3,}/.test(w.text)) + 1).map((w) => w.text).join(" ");
+  const right = clean(row.flatMap((l) => l.words).filter((w) => w.x >= r[2] - 1).sort((a, b) => a.x - b.x).slice(0, 5).map((w) => w.text).join(" "));
+  const above = ls.filter((l) => l.rect[1] >= r[3] - 2 && l.rect[1] < r[3] + 22 && l.rect[0] < r[2] && l.rect[2] > r[0]).sort((a, b) => a.rect[1] - b.rect[1])[0];
+  return (r[2] - r[0] < 25 && right) || clean(after) || (above && clean(above.text)) || "Поле";
+}
+async function addFlds(list: import("./formdesign").NewField[]) {
+  let names: string[] = [];
+  await pageOp(list.length > 1 ? `Добавлено полей: ${list.length}` : "Поле добавлено", async (b) => { const out = await (await import("./formdesign")).addFields(b, list); names = out.names; return out.bytes; }, list[0].page);
+  setTool("fields");
+  if (names.length === 1) await selectFld(list[0].page, names[0]);
+}
+async function selectFld(page: number, name: string) {
+  const it = (await fldLayer.list(page)).find((x) => fldInfo.get(x.id)?.name === name);
+  if (it) fldLayer.select(it);
+}
+async function changeFld(label: string, patch: import("./formdesign").FieldPatch, it = fldLayer.selected) {
+  if (!it) return;
+  const f = fldInfo.get(it.id)!;
+  let name = f.name;
+  await pageOp(label, async (b) => { const out = await (await import("./formdesign")).changeField(b, f.name, f.widget, patch, systemFont); name = out.name; return out.bytes; }, it.page);
+  setTool("fields");
+  if (!patch.remove) await selectFld(it.page, name);
+}
+for (const b of $("fldKind").querySelectorAll<HTMLElement>("button")) b.addEventListener("click", () => {
+  fldKind = b.dataset.v as Kind;
+  for (const x of $("fldKind").querySelectorAll("button")) x.classList.toggle("on", x === b);
+});
+$("fldName").addEventListener("change", () => { const v = $<HTMLInputElement>("fldName").value.trim(); if (v) void changeFld("Поле переименовано", { name: v }); });
+$("fldRequired").addEventListener("change", () => changeFld("Поле изменено", { required: $<HTMLInputElement>("fldRequired").checked }));
+$("fldOptions").addEventListener("change", () => { const options = $<HTMLInputElement>("fldOptions").value.split(";").map((s) => s.trim()).filter(Boolean); if (options.length) void changeFld("Список изменён", { options }); });
+$("fldDelete").addEventListener("click", () => changeFld("Поле удалено", { remove: true }));
+$("fldFind").addEventListener("click", async () => {
+  if (!doc) return;
+  const n = viewer.currentPageNumber, found: { rect: Rect; kind: Kind; name?: string }[] = [];
+  busy("Ищу места для полей…");
+  try {
+    for (const m of measure(await (await doc.getPage(n)).getTextContent())) for (const hit of m.item.str.matchAll(/_{4,}|[☐□]/g)) {
+      const rect: Rect = [m.x(hit.index), m.y0, m.x(hit.index + hit[0].length), m.y1], p = found.at(-1), box = hit[0][0] !== "_";
+      if (p && !box && p.kind === "text" && Math.abs(p.rect[1] - rect[1]) < 1 && rect[0] - p.rect[2] < 2) p.rect[2] = rect[2]; // черта из нескольких кусков
+      else found.push({ rect, kind: box ? "check" : "text" });
+    }
+    // пустые ячейки таблиц, у которых слева или сверху есть подпись
+    const task = openPdfJs(loadedBytes, true), { readLayout } = await import("./layout"), { splitTables } = await import("./rich");
+    const [lay] = await readLayout(await task.promise, [n], () => {}, false);
+    for (const { t, cells } of splitTables(lay.rows, lay.tables ?? []).placed) for (const row of t.rows) for (const c of row) {
+      const textOf = (x: typeof c | undefined) => (x ? (cells.get(x) ?? []).map((l) => l.runs.map((r) => r.text).join(" ")).join(" ").trim() : "");
+      const w = t.xs[c.c + c.span] - t.xs[c.c], h = t.ys[c.r + 1] - t.ys[c.r];
+      if (c.vmerge === "continue" || textOf(c) || w < 30 || h < 9 || h > 90) continue;
+      const left = textOf(row.filter((x) => x.c < c.c && textOf(x)).at(-1)), head = textOf(t.rows[0].find((x) => x.c <= c.c && x.c + x.span > c.c));
+      if (!left && !head) continue;
+      const name = left && head && head !== left && t.xs.length > 3 ? `${head} — ${left}` : left || head;
+      const [x0, y1] = [t.xs[c.c] + 1.5, lay.height - t.ys[c.r] - 1.5];
+      found.push({ rect: [x0, y1 - h + 3, x0 + w - 3, y1], kind: h > 34 ? "area" : "text", name });
+    }
+    await task.destroy();
+  } catch (e) {
+    console.error(e);
+  } finally {
+    busy(null);
+  }
+  const have = await fldLayer.list(n);
+  const fresh = found.filter((f) => !have.some((h) => h.rect[0] < f.rect[2] && h.rect[2] > f.rect[0] && h.rect[1] < f.rect[3] && h.rect[3] > f.rect[1]));
+  if (!fresh.length) return toast("Подчёркиваний, пустых ячеек и квадратиков не нашлось — обведите места мышью");
+  const list = [];
+  for (const f of fresh) list.push({ page: n, rect: f.rect, kind: f.kind, name: f.name ?? await fldLabel(n, f.rect) });
+  await addFlds(list);
+});
+addEventListener("keydown", (e) => {
+  const layer = picLayer.active ? picLayer : fldLayer.active ? fldLayer : null, it = layer?.selected;
+  if (!it || (e.target as HTMLElement).closest("input, textarea, select, dialog, .side")) return;
+  const step = e.shiftKey ? 10 : 1, d: Record<string, [number, number]> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] };
+  if (e.key === "Delete") { e.preventDefault(); $(layer === picLayer ? "picDelete" : "fldDelete").click(); }
+  else if (d[e.key]) {
+    e.preventDefault();
+    const [dx, dy] = d[e.key], r: Rect = [it.rect[0] + dx, it.rect[1] + dy, it.rect[2] + dx, it.rect[3] + dy];
+    if (layer === picLayer) void changePicture(it.id, "Картинка изменена", { rect: r }); else void changeFld("Поле изменено", { rect: r });
+  }
+});
 
 // ---------- Комментарии и список пометок ----------
 const commentPop = $<HTMLFormElement>("commentPop");
@@ -1424,7 +1628,7 @@ $("notesList").addEventListener("click", (e) => {
 
 // ---------- Замазывание ----------
 const redactor = new RedactLayer(viewer, container, () => updateRedact());
-eventBus.on("pagerendered", ({ pageNumber }: { pageNumber: number }) => { redactor.renderPage(pageNumber); renderDiff(pageNumber); });
+eventBus.on("pagerendered", ({ pageNumber }: { pageNumber: number }) => { redactor.renderPage(pageNumber); void picLayer.renderPage(pageNumber); void fldLayer.renderPage(pageNumber); renderDiff(pageNumber); });
 function updateRedact() {
   const n = redactor.boxes.length;
   const pagesN = new Set(redactor.boxes.map((b) => b.page)).size;
@@ -1682,6 +1886,8 @@ menu.addEventListener("click", async (e) => {
   if (!kind || !doc) return;
   menu.hidden = true;
   if (kind === "signatures") return showSignatures(true);
+  if (kind === "esign") return openSign();
+  if (kind === "pdfa") return savePdfA();
   if (kind === "fill") return openFill();
   if (kind === "window") return moveToWindow();
   if (kind === "saveas") return save(true);
@@ -1777,7 +1983,7 @@ const FORMATS: Format[] = [
 ];
 const GROUPS: Record<Group, { title: string; hint: string }> = {
   text: { title: "Документы", hint: "Только текст: заголовки и абзацы, без картинок и оформления." },
-  table: { title: "Таблицы", hint: "Каждая строка страницы — строка таблицы, таблицы — ячейка в ячейку, с линиями и без. Суммы и количества становятся числами." },
+  table: { title: "Таблицы", hint: "Каждая строка страницы — строка таблицы, таблицы — ячейка в ячейку, с линиями и без. В Excel — со шрифтами, заливкой и рамками; таблица на несколько страниц собирается на одном листе. Суммы и количества становятся числами." },
   image: { title: "Картинки", hint: "Страницы как есть, с пометками и подписями. Несколько страниц в PNG, JPG и WebP — архивом zip." },
 };
 const exportDlg = $<HTMLDialogElement>("exportDlg");
@@ -1876,11 +2082,10 @@ exportDlg.addEventListener("close", async () => {
       const own = await openPdfJs(await currentBytes(), true).promise;
       try {
         const { readLayout } = await import("./layout");
-        const { sheetRows } = await import("./rich");
         const lay = await readLayout(own, list, progress("Ищу таблицы"), false);
-        const sheets: fmt.PageText[] = lay.map((p) => ({ blocks: [], ...sheetRows(p) }));
-        if (!sheets.some((p) => p.rows.length)) return toast("На этих страницах нет текста — это скан. Сначала распознайте текст (кнопка OCR)", true);
-        out = { blob: f.id === "xlsx" ? fmt.toXlsx(sheets) : fmt.toCsv(sheets), name: `${base}.${f.ext}` };
+        const csv = async (l: typeof lay) => { const { sheetRows } = await import("./rich"); return fmt.toCsv(l.map((p) => ({ blocks: [], ...sheetRows(p) }))); };
+        if (!lay.some((p) => p.rows.length || p.turned.length)) return toast("На этих страницах нет текста — это скан. Сначала распознайте текст (кнопка OCR)", true);
+        out = { blob: f.id === "xlsx" ? (await import("./excel")).toXlsxStyled(lay, list) : await csv(lay), name: `${base}.${f.ext}` };
       } finally {
         await own.loadingTask.destroy();
       }
@@ -2498,6 +2703,112 @@ async function showSignatures(fromMenu = false) {
 }
 $("sigOpen").addEventListener("click", () => showSignatures());
 $("sigClose").addEventListener("click", () => { $("sigBanner").hidden = true; });
+
+// ---------- Подписать электронной подписью (sign.ts, sigsign.rs) ----------
+const esignDlg = $<HTMLDialogElement>("esignDlg");
+let esCerts: import("./sign").Cert[] = [], esHow = "pdf";
+$("esignItem").hidden = !desktop || !/Windows/.test(navigator.userAgent);
+const esPicked = () => esCerts.find((c) => c.id === $<HTMLSelectElement>("esCert").value);
+function renderSign() {
+  const c = esPicked(), day = (t: number) => new Date(t).toLocaleDateString("ru-RU");
+  $("esNote").textContent = c
+    ? [c.org !== c.name && c.org, `выдал: ${c.issuer}`, `действует до ${day(c.to)}`, c.gost ? "ГОСТ" : ""].filter(Boolean).join(" · ")
+    : "Сертификатов с закрытым ключом не нашлось. Вставьте токен и проверьте, что сертификат установлен в хранилище «Личное» (в КриптоПро CSP: Сервис → Просмотреть сертификаты в контейнере → Установить).";
+  $<HTMLButtonElement>("esGo").disabled = !c;
+  $("esReasonRow").hidden = $("esMarkRow").hidden = esHow !== "pdf";
+}
+async function openSign() {
+  if (!doc) return;
+  try { esCerts = await signCerts(); } catch (e) { console.error(e); esCerts = []; }
+  const last = localStorage.getItem("as-pdf.esCert");
+  $("esCert").innerHTML = esCerts.map((c) => `<option value="${esc(c.id)}"${c.id === last ? " selected" : ""}>${esc(c.name)}${c.org && c.org !== c.name ? ` — ${esc(c.org)}` : ""}</option>`).join("");
+  renderSign();
+  esignDlg.showModal();
+}
+$("esCert").addEventListener("change", renderSign);
+for (const b of $("esHow").querySelectorAll<HTMLElement>("button")) b.addEventListener("click", () => {
+  esHow = b.dataset.v!;
+  for (const x of $("esHow").querySelectorAll("button")) x.classList.toggle("on", x === b);
+  renderSign();
+});
+$("esGo").addEventListener("click", async () => {
+  const cert = esPicked();
+  if (!cert || !doc) return;
+  esignDlg.close();
+  localStorage.setItem("as-pdf.esCert", cert.id);
+  busy("Подписываю…");
+  try {
+    const signer = (data: Uint8Array) => signData(cert.id, data);
+    if (esHow === "sig") {
+      // подписываем ровно тот файл, что лежит на диске: несохранённые правки сначала записать
+      if (dirty) { busy(null); await save(); if (dirty) return; busy("Подписываю…"); }
+      const file = fileId !== undefined ? await readFileRef({ id: fileId, name: fileName }) : (await rewriteClean(await currentBytes())).bytes;
+      const sig = await signer(file);
+      busy(null);
+      if (await saveFile(new Blob([sig as BlobPart], { type: "application/pkcs7-signature" }), `${/\.pdf$/i.test(fileName) ? fileName : `${fileName}.pdf`}.sig`)) toast("Подпись сохранена. Храните её вместе с документом");
+      return;
+    }
+    const { signPdf, freeSpot } = await import("./sign");
+    const { bytes } = await rewriteClean(await currentBytes());
+    let mark: import("./sign").Mark | undefined;
+    if ($<HTMLInputElement>("esMark").checked) {
+      const n = doc.numPages, p = await doc.getPage(n), k = 0.6, vp = p.getViewport({ scale: k, rotation: 0 });
+      const c = Object.assign(document.createElement("canvas"), { width: Math.floor(vp.width), height: Math.floor(vp.height) });
+      await p.render({ canvas: c, canvasContext: c.getContext("2d", { willReadFrequently: true })!, viewport: vp }).promise;
+      const [w, h] = [226, 72], [x, y] = freeSpot(c, w, h, k);
+      const [px, py] = vp.convertToPdfPoint(x * k, (y + h) * k);
+      mark = { page: n - 1, rect: [px, py, px + w, py + h] };
+    }
+    const out = await signPdf(bytes, cert, signer, { reason: $<HTMLInputElement>("esReason").value.trim() || undefined, mark, load: systemFont });
+    // сразу проверяем то, что получилось
+    const check = (await (await import("./sigcheck")).checkSignatures(out, verifySignature)).at(-1);
+    if (!check || check.integrity === "bad" || check.signature === "bad") throw new Error("проверка новой подписи не прошла");
+    busy(null);
+    const saved = await saveFile(new Blob([out as BlobPart], { type: "application/pdf" }), `${baseName(fileName)} (подписан).pdf`);
+    if (saved) toast(`Документ подписан: ${saved.name}`);
+  } catch (e) {
+    console.error(e);
+    const why = String((e as Error)?.message ?? e);
+    toast(why === "отменено" ? "Подписание отменено" : `Не получилось подписать: ${why}`, why !== "отменено");
+  } finally {
+    busy(null);
+  }
+});
+
+// ---------- Сохранить для архива: PDF/A-2b (pdfa.ts) ----------
+async function savePdfA() {
+  if (!doc) return;
+  const ctrl = new AbortController(), cancel = $("busyCancel"), stop = () => ctrl.abort();
+  busy("Готовлю PDF/A…");
+  cancel.addEventListener("click", stop);
+  try {
+    const { pagesToRaster, readMeta, toPdfA } = await import("./pdfa");
+    let { bytes } = await rewriteClean(await currentBytes());
+    const meta = await readMeta(bytes), pagesN = await pagesToRaster(bytes);
+    if (pagesN.length) {
+      // шрифта нет ни в файле, ни на компьютере: страница — картинкой, текст распознаём, чтобы искался
+      cancel.hidden = false;
+      const src = openPdfJs(bytes);
+      const r = await applyRedactions(await src.promise, bytes, pagesN.map((page) => ({ page, rect: [-20, -20, -10, -10] })), (d, t) => busy(`Страница ${Math.min(d + 1, t)} из ${t}`));
+      await src.destroy();
+      const tmp = openPdfJs(r.bytes);
+      bytes = await (await import("./ocr")).ocr(await tmp.promise, r.bytes, r.pages, (n) => busy(`Распознаю страницу ${n}`), ctrl.signal);
+      await tmp.destroy();
+    }
+    const out = await toPdfA(bytes, systemFont, meta, async () => new Uint8Array(await (await fetch(`${ASSETS}iccs/CGATS001Compat-v2-micro.icc`)).arrayBuffer()));
+    busy(null);
+    const saved = await saveFile(new Blob([out as BlobPart], { type: "application/pdf" }), `${baseName(fileName)} (PDF-A).pdf`);
+    if (saved) toast(pagesN.length ? `Сохранено в PDF/A. Страниц картинкой: ${pagesN.length} — в файле не было их шрифтов` : "Сохранено в PDF/A-2b");
+  } catch (e) {
+    if ((e as Error).name === "AbortError") return toast("Отменено");
+    console.error(e);
+    toast(`Не получилось сохранить в PDF/A: ${(e as Error).message}`, true);
+  } finally {
+    cancel.removeEventListener("click", stop);
+    cancel.hidden = true;
+    busy(null);
+  }
+}
 
 // ---------- Бланки из Excel (fill.ts) ----------
 const fillDlg = $<HTMLDialogElement>("fillDlg");

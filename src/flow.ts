@@ -364,7 +364,7 @@ export function flowFiles(source: PageLayout[]) {
     // рисунки: с текстом поверх — подложкой, остальные — в тексте на своём месте
     const behind: Picture[] = [], inline: Item[] = [];
     for (const pic of page.pictures) {
-      const over = pic.graphics || page.rows.some((r) => r.y > pic.y + 2 && r.y - r.size * 0.5 < pic.y + pic.h - 2 && r.segs.some((s) => s[0].x0 < pic.x + pic.w - 2 && s.at(-1)!.x1 > pic.x + 2)) || pic.w * pic.h > page.width * page.height * 0.8;
+      const over = pic.graphics || pic.free || page.pictures.some((q) => q !== pic && !q.graphics && !q.free && q.y < pic.y + pic.h - 2 && q.y + q.h > pic.y + 2 && q.w * q.h > pic.w * pic.h) || page.rows.some((r) => r.y > pic.y + 2 && r.y - r.size * 0.5 < pic.y + pic.h - 2 && r.segs.some((s) => s[0].x0 < pic.x + pic.w - 2 && s.at(-1)!.x1 > pic.x + 2)) || pic.w * pic.h > page.width * page.height * 0.8;
       if (over) behind.push(pic);
       else {
         const rid = `rIdImg${media.length + 1}`;

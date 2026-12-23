@@ -1,6 +1,6 @@
 ﻿# Тестовые документы, сделанные настоящим Word: html из этой папки -> tests\fixtures\office-*.pdf
 # (в договор — колонтитулы с номером страницы и сноска; бюллетень набирается здесь: две колонки и картинка).
-# Нужен Word; готовые PDF лежат в git. Запуск: powershell -File tests\samples\make.ps1 <contract|invoice|letter|newsletter>
+# Нужен Word; готовые PDF лежат в git. Запуск: powershell -File tests\samples\make.ps1 <contract|invoice|letter|newsletter|list>
 # По одному документу за запуск: в одном сеансе Word на экспорте зависал.
 param([Parameter(Mandatory)][string]$name)
 $here = $PSScriptRoot
@@ -17,7 +17,7 @@ try {
   $t = "В ноябре отдел перешёл на новый порядок согласования документов. Теперь договор проходит три этапа вместо пяти, а средний срок сократился с девяти рабочих дней до четырёх."
   for ($i = 0; $i -lt 5; $i++) { $sel.TypeText($t); $sel.TypeParagraph(); if ($i -eq 1) { $sel.ParagraphFormat.Alignment = 1; [void]$sel.InlineShapes.AddPicture((Join-Path (Split-Path (Split-Path $here)) "docs\logo.png")); $s1 = $d.InlineShapes.Item(1); $s1.LockAspectRatio = -1; $s1.Width = 90; $sel.TypeParagraph(); $sel.ParagraphFormat.Alignment = 3 } }
   } else {
-    $src = @{ contract = "договор"; invoice = "счёт"; letter = "письмо" }[$name]
+    $src = @{ contract = "договор"; invoice = "счёт"; letter = "письмо"; list = "ведомость" }[$name]
     Copy-Item -LiteralPath "$here\$src.html" "$tmp.html"
     $d = $w.Documents.Open("$tmp.html", $false, $true); $d.SaveAs([ref]"$tmp.docx", [ref]16); $d.Close([ref]0)
     $d = $w.Documents.Open("$tmp.docx")

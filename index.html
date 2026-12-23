@@ -23,13 +23,16 @@
         <button data-tool="highlight" title="Выделить маркером (H)">{{highlight}}<span>Маркер</span></button>
         <button data-tool="freetext" title="Надпись (T)">{{type}}<span>Надпись</span></button>
         <button data-tool="ink" title="Рисовать (D)">{{pen}}<span>Рисунок</span></button>
-        <button data-tool="edittext" title="Изменить текст: щёлкните строку (E)">{{edittext}}<span>Изменить текст</span></button>
+        <button data-tool="edittext" title="Изменить текст: щёлкните абзац или строку (E)">{{edittext}}<span>Изменить текст</span></button>
         <button data-tool="comment" title="Комментарий с вашим именем и датой (C)">{{comment}}<span>Комментарий</span></button>
         <span class="menu-wrap">
           <button data-tool="stamp" id="insertBtn" title="Вставить картинку, подпись или штамп (I)">{{image}}<span>Вставить</span></button>
           <div class="menu" id="insertMenu" hidden>
             <button data-insert="image">{{image}}Картинка из файла…</button>
             <button data-insert="sign">{{sign}}Подпись…</button>
+            <hr><small class="menu-title">В документе</small>
+            <button data-insert="picture">{{image}}Картинки: заменить, передвинуть, сохранить…</button>
+            <button data-insert="fields">{{fields}}Поля бланка: расставить…</button>
             <div id="stampItems"></div>
           </div>
         </span>
@@ -62,6 +65,7 @@
             <button data-export="compare">Сравнить с другой версией…</button>
             <button data-export="versions" id="versionsItem">Версии файла…</button>
             <button data-export="signatures">Электронные подписи…</button>
+            <button data-export="esign" id="esignItem">Подписать электронной подписью…</button>
             <button data-export="window" id="windowItem">Открыть в отдельном окне</button>
             <hr><small class="menu-title">Страницы и файлы</small>
             <button data-export="numbers">Нумерация и колонтитулы…</button>
@@ -74,6 +78,7 @@
             <button data-export="office" id="officeItem">Word или Excel → PDF…</button>
             <hr>
             <button data-export="export">Экспорт в другие форматы…<kbd>Ctrl+E</kbd></button>
+            <button data-export="pdfa">Сохранить для архива (PDF/A)…</button>
             <button data-export="print">Печать…<kbd>Ctrl+P</kbd></button>
           </div>
         </div>
@@ -96,10 +101,39 @@
         <span>Толщина</span><input type="range" min="1" max="20" value="2" id="inkSize"><output id="inkSizeOut">2</output>
       </div>
       <div class="param" data-for="edittext">
-        <span>Шрифт</span><select id="etFont" class="fontPick" title="Шрифт исправленной строки"><option value="">Как в строке</option></select>
+        <span class="seg mini" id="etWhole" title="Что править: абзац целиком (строки перенесутся сами) или одну строку">
+          <button type="button" data-v="para" class="on">Абзац</button>
+          <button type="button" data-v="line">Строка</button>
+        </span>
+        <i class="sep"></i>
+        <span>Шрифт</span><select id="etFont" class="fontPick" title="Шрифт исправленного текста"><option value="">Как был</option></select>
         <span>Размер</span><input type="number" id="etSize" min="4" max="144" step="0.5" title="Размер, пт">
         <div class="styleBtns"><button type="button" id="etBold" title="Жирный"><b>Ж</b></button><button type="button" id="etItalic" title="Курсив"><i>К</i></button></div>
-        <span class="hint">Щёлкните строку · <b>Enter</b> — сохранить · <b>Esc</b> — отмена</span>
+        <span class="hint">Щёлкните текст · <b>Enter</b> — сохранить · <b>Esc</b> — отмена</span>
+      </div>
+      <div class="param" data-for="picture">
+        <span class="hint" id="picHint">Щёлкните картинку на странице</span>
+        <button class="btn small" id="picReplace" disabled>Заменить…</button>
+        <button class="btn small ghost" id="picSave" disabled>Сохранить отдельно…</button>
+        <button class="btn small danger" id="picDelete" disabled>Удалить</button>
+        <input type="file" id="picInput" accept="image/png,image/jpeg" hidden>
+      </div>
+      <div class="param" data-for="fields">
+        <span class="seg mini" id="fldKind" title="Какое поле рисовать мышью на странице">
+          <button type="button" data-v="text" class="on">Строка</button>
+          <button type="button" data-v="area">Много строк</button>
+          <button type="button" data-v="check">Галочка</button>
+          <button type="button" data-v="list">Список</button>
+        </span>
+        <button class="btn small ghost" id="fldFind" title="Подчёркивания, пустые ячейки таблиц и квадратики на этой странице станут полями">Найти места</button>
+        <i class="sep"></i>
+        <span class="hint" id="fldHint">Обведите мышью место для поля</span>
+        <span id="fldEdit" hidden>
+          <input type="text" id="fldName" maxlength="60" placeholder="Имя поля" title="Имя поля — по нему поле заполняется из Excel">
+          <input type="text" id="fldOptions" placeholder="Варианты через ;" title="Варианты списка через точку с запятой">
+          <label class="mini-check"><input type="checkbox" id="fldRequired">Обязательное</label>
+          <button class="btn small danger" id="fldDelete">Удалить</button>
+        </span>
       </div>
       <div class="param" data-for="comment">
         <span>Щёлкните на странице · <b id="commentAuthor"></b></span>
@@ -499,6 +533,19 @@
         <header><h2>Электронные подписи</h2><button class="icon small" value="cancel" title="Закрыть">{{close}}</button></header>
         <div class="sig-list" id="sigList"></div>
         <p class="note-text">Проверяется, что документ не изменён после подписи и что подпись сделана ключом из сертификата подписанта. В программе для Windows проверяется и сертификат — по центрам, которым доверяет этот компьютер. Юридически значимую проверку делает программа электронной подписи организации.</p>
+      </form>
+    </dialog>
+
+    <dialog class="sheet" id="esignDlg">
+      <form method="dialog">
+        <header><h2>Подписать электронной подписью</h2><button class="icon small" value="cancel" title="Закрыть">{{close}}</button></header>
+        <label class="field"><span>Сертификат</span><select id="esCert"></select></label>
+        <p class="note-text" id="esNote"></p>
+        <div class="seg" id="esHow"><button type="button" data-v="pdf" class="on">Внутри PDF</button><button type="button" data-v="sig">Отдельным файлом .sig</button></div>
+        <label class="field" id="esReasonRow"><span>Причина (необязательно)</span><input type="text" id="esReason" maxlength="120" placeholder="Например: Утверждаю"></label>
+        <label class="check" id="esMarkRow"><input type="checkbox" id="esMark" checked> Отметка о подписи на последней странице</label>
+        <p class="note-text">Подписанный документ сохранится отдельным файлом. Любая правка после подписи сделает её недействительной. Пароль или токен спросит программа криптографии (Windows, КриптоПро).</p>
+        <footer><button class="btn ghost" value="cancel">Отмена</button><button type="button" class="btn primary" id="esGo">Подписать</button></footer>
       </form>
     </dialog>
 

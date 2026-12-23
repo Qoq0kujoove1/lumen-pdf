@@ -9,6 +9,7 @@ import type { TextItem } from "pdfjs-dist/types/src/display/api";
 import { toBlob } from "./export";
 import { gutters } from "./columns";
 import { rotated } from "./deskew";
+import { SCAN_SCALE, scanPictures, styleWords } from "./scanstyle";
 import { cellAt, findTables, freeTables, horizontals, rasterSegs, ruledTables, splitGap, vectorSegs, type Table } from "./tables";
 
 export type Progress = (done: number, total: number) => void;
@@ -20,7 +21,7 @@ export type Run = { text: string; font: string; bold: boolean; italic: boolean; 
  *  mark — маркер или номер пункта списка перед текстом. */
 export type Row = { y: number; size: number; segs: Run[][]; mark?: Run };
 /** Картинка на странице: место и размер в пунктах от левого верхнего угла. graphics — слой линий и заливок. */
-export type Picture = { x: number; y: number; w: number; h: number; data: Uint8Array; type: "png" | "jpeg"; graphics?: boolean };
+export type Picture = { x: number; y: number; w: number; h: number; data: Uint8Array; type: "png" | "jpeg"; graphics?: boolean; free?: boolean };
 /** Таблица с цветом рамок (RRGGBB). */
 export type PageTable = Table & { color: string };
 /** Повёрнутая строка: x, y — начало линии букв; angle — градусы по часовой стрелке; width — длина строки. */
@@ -258,7 +259,16 @@ async function pageLayout(page: PDFPageProxy, pictures: boolean, flow: boolean):
   const visible = parts.filter((p) => p.str.trim());
   // скан с распознанным (невидимым) текстом: показываем текст чёрным, а снимок страницы не переносим
   const scan = visible.length > 0 && visible.filter((p) => p.hidden).length > visible.length / 2;
+  let photo: HTMLCanvasElement | null = null; // снимок страницы: по нему узнаём шрифт и вырезаем печати, подписи, фото
+  let boxes: ReturnType<typeof styleWords> = new Map();
   if (scan) {
+    photo = await layer(page, SCAN_SCALE, () => true);
+    if (tilt) { const p = rotated(photo, tilt); photo.width = photo.height = 0; photo = p; }
+    const hidden = parts.filter((p) => p.hidden && p.str.trim());
+    for (const p of hidden) p.color = "000000";
+    const before = hidden.map((p) => natural(p.str, p.font, p.bold, p.italic, p.size));
+    boxes = styleWords(hidden, photo);
+    hidden.forEach((p, i) => { p.k = (p.k ?? 1) * (before[i] / (natural(p.str, p.font, p.bold, p.italic, p.size) || 1)); });
     scanSizes(parts);
   }
 
@@ -303,6 +313,10 @@ async function pageLayout(page: PDFPageProxy, pictures: boolean, flow: boolean):
     }
     for (const [o, all] of usage) if (all) tableOps.add(o);
   }
+  // рисунки на скане: прочитанное внутри печати — не текст документа
+  const cuts = scan && pictures ? scanPictures(photo!, parts.filter((p) => p.hidden && p.str.trim()), boxes, found) : null;
+  if (cuts?.drop.size) for (let i = parts.length - 1; i >= 0; i--) if (cuts.drop.has(parts[i])) parts.splice(i, 1);
+  if (photo) photo.width = photo.height = 0;
   // ссылки: только обычные адреса (как и при щелчке в программе)
   for (const a of await page.getAnnotations().catch(() => [])) {
     if (a.subtype !== "Link" || typeof a.url !== "string" || !/^(https?|mailto):/i.test(a.url)) continue;
@@ -316,8 +330,8 @@ async function pageLayout(page: PDFPageProxy, pictures: boolean, flow: boolean):
   const pageArea = vp.width * vp.height;
   // линии таблиц станут рамками ячеек в Word — в слой графики их не рисуем
   const tables: PageTable[] = [];
-  for (const t of found) tables.push({ ...t, color: scanColor.get(t) ?? (pictures ? await lineColor(page, t) : "000000") });
-  if (pictures) {
+  for (const t of found) tables.push({ ...t, color: scanColor.get(t) ?? await lineColor(page, t) });
+  if (pictures || tables.length) {
     const g = await layer(page, IMG_SCALE, (i, l) => !(separate.has(i) || tableOps.has(i) || (TEXT.has(l.fnArray[i]) && !inAnnot[i])));
     const gctx = g.getContext("2d", { willReadFrequently: true })!;
     // закрашенная ячейка таблицы — заливка ячейки, а не рисунок под таблицей
@@ -329,16 +343,22 @@ async function pageLayout(page: PDFPageProxy, pictures: boolean, flow: boolean):
       if (Math.min(r, gr, b) < 253) c.fill = [r, gr, b].map((v) => v.toString(16).padStart(2, "0")).join("").toUpperCase();
       gctx.clearRect((x0 - 1) * IMG_SCALE, (y0 - 1) * IMG_SCALE, (x1 - x0 + 2) * IMG_SCALE, (y1 - y0 + 2) * IMG_SCALE);
     }
-    const gpx = gctx.getImageData(0, 0, g.width, g.height).data;
-    const gb = inkBox(gpx, g.width, g.height, true);
-    if (gb) pics.push(await crop(g, gb, IMG_SCALE, true));
+    if (pictures) {
+      const gb = inkBox(gctx.getImageData(0, 0, g.width, g.height).data, g.width, g.height, true);
+      if (gb) pics.push(await crop(g, gb, IMG_SCALE, true));
+    }
     g.width = g.height = 0;
-    for (const k of separate) {
+    if (pictures) for (const k of separate) {
       const c = await layer(page, IMG_SCALE, (i, l) => i === k || !(paints(l.fnArray[i], l.argsArray[i]) || TEXT.has(l.fnArray[i])));
       const b = inkBox(c.getContext("2d")!.getImageData(0, 0, c.width, c.height).data, c.width, c.height, false);
       if (b && !(scan && ((b.x1 - b.x0) * (b.y1 - b.y0)) / IMG_SCALE ** 2 > pageArea * 0.4)) pics.push(await crop(c, b, IMG_SCALE));
       c.width = c.height = 0;
     }
+  }
+  for (const { canvas: c, box, photo: solid } of cuts?.pictures ?? []) {
+    // печать и подпись стоят на своём месте листа, поверх или рядом с текстом
+    pics.push({ ...(!solid && { free: true }), ...(await crop(c, { x0: 0, y0: 0, x1: c.width, y1: c.height }, SCAN_SCALE)), x: box.x0, y: box.y0 });
+    c.width = c.height = 0;
   }
   page.cleanup();
   // вертикаль таблицы между кусками — это разные ячейки: куски не склеиваем
@@ -407,7 +427,6 @@ function scanSizes(parts: Part[]) {
       p.end = j < l.length - 1 ? Math.min(p.x + w * 1.15, Math.max(p.x + w * 0.8, l[j + 1].x - natural(" ", p.font, p.bold, p.italic, p.size))) : p.x + w;
     });
   });
-  for (const p of parts) if (p.hidden) p.color = "000000";
 }
 
 // знаки шрифтов Symbol и Wingdings лежат в «частной» области Юникода: другим шрифтом они — пустые квадраты

@@ -159,6 +159,10 @@ export async function verifySignature(sig: Uint8Array, data: Uint8Array, at: Dat
   return invoke<NativeVerdict>("verify_signature", body, { headers: { "x-time": at ? String(at.getTime()) : "" } });
 }
 
+/** Сертификаты с закрытым ключом (программа для Windows) и подпись данных выбранным. */
+export const signCerts = () => (desktop ? invoke<import("./sign").Cert[]>("sign_certs") : Promise.resolve([]));
+export const signData = async (cert: string, data: Uint8Array) => new Uint8Array(await invoke<ArrayBuffer>("sign_data", data, { headers: { "x-cert": cert } }));
+
 /** Документ Word или Excel → PDF рядом с ним (Office или LibreOffice на компьютере). null — отменили выбор. */
 export async function convertOffice(): Promise<Opened | null> {
   const r = await invoke<FileRef | null>("convert_office");

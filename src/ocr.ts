@@ -17,7 +17,7 @@ import { findTables, rasterSegs, type Table } from "./tables";
 const OCR = new URL("ocr/", document.baseURI).href;
 // невидимый текст — шрифтом интерфейса Golos: в нём есть и казахские буквы (в Liberation Sans из pdf.js их нет)
 const FONT = new URL("fonts/golos.ttf", document.baseURI).href;
-import { ocrDpi } from "./perf";
+import { ocrWorkers, ocrDpi } from "./perf";
 export { pagesWithoutText } from "./scan";
 // 300 dpi — лучше узнаёт мелкий шрифт; на слабых компьютерах 250: снимок страницы вдвое легче
 const DPI = ocrDpi;
@@ -36,6 +36,32 @@ async function render(doc: PDFDocumentProxy, n: number) {
   await page.render({ canvas, canvasContext: ctx, viewport }).promise;
   page.cleanup();
   return { canvas, viewport };
+}
+
+/** Зерно и желтизна бумаги — в белое (только на копии для чтения): снимок легче, распознавание быстрее. */
+function whiten(canvas: HTMLCanvasElement) {
+  const g = canvas.getContext("2d", { willReadFrequently: true })!, w = canvas.width, h = canvas.height;
+  const STRIP = 256; // полосами: целый снимок ещё раз в памяти — это 35 МБ
+  for (let y = 0; y < h; y += STRIP) {
+    const img = g.getImageData(0, y, w, Math.min(STRIP, h - y)), d = img.data;
+    // тон бумаги — свой у каждой полосы и её шестнадцатой части: тени по краям скана не мешают
+    const part = Math.ceil(w / 16);
+    for (let px = 0; px < w; px += part) {
+      const hist = new Uint32Array(256), end = Math.min(w, px + part);
+      let n = 0;
+      for (let yy = 0; yy < img.height; yy += 4) for (let x = px; x < end; x += 4) { hist[d[(yy * w + x) * 4 + 1]]++; n++; }
+      let paper = 255;
+      let seen = 0;
+      while (paper > 0 && (seen += hist[paper]) < n * 0.4) paper--;
+      if (paper < 150) continue; // тёмный кусок (фото, плашка) — не трогаем
+      const lim = paper - 28;
+      for (let yy = 0; yy < img.height; yy++) for (let x = px; x < end; x++) {
+        const i = (yy * w + x) * 4;
+        if (d[i] > lim && d[i + 1] > lim && d[i + 2] > lim) d[i] = d[i + 1] = d[i + 2] = 255;
+      }
+    }
+    g.putImageData(img, 0, y);
+  }
 }
 
 /** Слова строки с линией шрифта: по ней ставим невидимый текст, чтобы выделение совпало с буквами. */
@@ -105,8 +131,17 @@ async function fixLatin(lines: Line[], canvas: HTMLCanvasElement, eng: () => Pro
       if (!suspicious(w)) continue;
       const latinNearby = latin.some((l, k) => l && k !== i);
       const pad = Math.round((w.bbox.y1 - w.bbox.y0) * 0.25);
-      const rectangle = { left: Math.max(0, w.bbox.x0 - pad), top: Math.max(0, w.bbox.y0 - pad), width: w.bbox.x1 - w.bbox.x0 + 2 * pad, height: w.bbox.y1 - w.bbox.y0 + 2 * pad };
-      const { data } = await (await eng()).recognize(canvas, { rectangle });
+      // вырезаем слово: целый снимок страницы ради каждого слова кодировался бы заново (полсекунды на слово)
+      const [ww, wh] = [Math.round(w.bbox.x1 - w.bbox.x0 + 2 * pad), Math.round(w.bbox.y1 - w.bbox.y0 + 2 * pad)];
+      if (ww < 4 || wh < 4) continue;
+      const cut = document.createElement("canvas");
+      [cut.width, cut.height] = [ww, wh];
+      const cg = cut.getContext("2d")!;
+      cg.fillStyle = "#fff";
+      cg.fillRect(0, 0, ww, wh);
+      cg.drawImage(canvas, pad - w.bbox.x0, pad - w.bbox.y0);
+      const { data } = await (await eng()).recognize(cut);
+      cut.width = cut.height = 0;
       const text = data.text.trim();
       if (preferLatin(w, text, data.confidence, latinNearby)) w.text = text;
     }
@@ -248,44 +283,90 @@ export type OcrPage = { n: number; viewport: PageViewport; lines: Line[] };
  * распознавание может идти в фоне по копии документа, пока человек работает с ним дальше.
  */
 export async function recognize(doc: PDFDocumentProxy, pages: number[], onProgress: OcrProgress, signal: AbortSignal): Promise<OcrPage[]> {
-  let current = 0;
-  const worker = await createWorker(["rus", "kaz", "eng"], OEM.LSTM_ONLY, options((m) => { if (m.status === "recognizing text") onProgress(pages[current], current, pages.length, m.progress); }));
+  // на обычном компьютере две страницы сразу; при 4 ГБ — по одной
+  const pool = pages.length > 1 ? ocrWorkers : 1;
+  let next = 0, done = 0;
+  const parts = new Map<number, number>(); // страница → доля прочитанного
+  const report = (n: number) => onProgress(n, done, pages.length, Math.min(pages.length - done, [...parts.values()].reduce((a, b) => a + b, 0)));
+  const workers: Worker[] = [];
   // английская модель для перепроверки — только если на страницах нашлись подозрительные слова
   let engWorker: Promise<Worker> | null = null;
   const eng = () => (engWorker ??= createWorker("eng", OEM.LSTM_ONLY, options()).then(async (w) => { await w.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_WORD }); return w; }));
-  const abort = () => { worker.terminate(); engWorker?.then((w) => w.terminate()); };
+  let stop = () => {};
+  const stopped = new Promise<never>((_, no) => { stop = () => no(new DOMException("Распознавание отменено", "AbortError")); });
+  stopped.catch(() => {}); // отмену ждём ниже
+  const abort = () => { for (const w of workers) w.terminate(); engWorker?.then((w) => w.terminate()); stop(); };
   signal.addEventListener("abort", abort);
   const out: OcrPage[] = [];
-  try {
-    for (; current < pages.length; current++) {
-      if (signal.aborted) break;
-      const n = pages[current];
-      onProgress(n, current, pages.length, 0);
-      const { canvas: photo, viewport } = await render(doc, n);
-      // скан лёг криво: читаем выровненный снимок, а слова потом ставим на их настоящие места
-      const angle = skewOf(photo), canvas = angle ? rotated(photo, angle) : photo;
-      if (angle) photo.width = photo.height = 0;
-      const tables = gridOf(canvas);
-      eraseGrid(tables, canvas);
-      const { data } = await worker.recognize(canvas, {}, { blocks: true, text: false });
-      const lines = (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines));
-      await missedCells(tables, lines, canvas, worker);
-      for (const l of lines) bullet(l);
-      // «№» модель часто читает как «Ме» или «Ne» — таких слов нет
-      for (const l of lines) for (const w of l.words) if (/^(Ме|Мe|Nе|Ne|Ng)$/.test(w.text.trim())) w.text = "№";
-      // «ООО «Пример»» — три буквы, а не три нуля
-      for (const l of lines) l.words.forEach((w, i) => { if (w.text.trim() === "000" && /^[«"“]/.test(l.words[i + 1]?.text ?? "")) w.text = "ООО"; });
-      await fixLatin(lines, canvas, eng);
-      if (angle) unskew(lines, angle, canvas.width, canvas.height);
-      canvas.width = canvas.height = 0;
-      out.push({ n, viewport, lines });
+  const run = async () => {
+    let mine = 0;
+    const worker = await createWorker(["rus", "kaz", "eng"], OEM.LSTM_ONLY, options((m) => {
+      if (m.status !== "recognizing text" || !mine) return;
+      parts.set(mine, Math.max(parts.get(mine) ?? 0, m.progress));
+      report(mine);
+    }));
+    workers.push(worker);
+    if (signal.aborted) { worker.terminate(); return; }
+    while (next < pages.length && !signal.aborted) {
+      mine = pages[next++];
+      parts.set(mine, 0);
+      report(mine);
+      out.push(await readPage(doc, mine, worker, eng));
+      parts.delete(mine);
+      done++;
     }
-    if (signal.aborted) throw new DOMException("Распознавание отменено", "AbortError");
-    return out;
+  };
+  try {
+    if (signal.aborted) abort();
+    await Promise.race([Promise.all(Array.from({ length: pool }, run)), stopped]);
+    return out.sort((a, b) => pages.indexOf(a.n) - pages.indexOf(b.n));
   } finally {
     signal.removeEventListener("abort", abort);
-    if (!signal.aborted) await Promise.all([worker.terminate(), (engWorker as Promise<Worker> | null)?.then((w) => w.terminate())]);
+    if (!signal.aborted) await Promise.all([...workers.map((w) => w.terminate()), (engWorker as Promise<Worker> | null)?.then((w) => w.terminate())]);
   }
+}
+
+async function readPage(doc: PDFDocumentProxy, n: number, worker: Worker, eng: () => Promise<Worker>): Promise<OcrPage> {
+  const { canvas: photo, viewport } = await render(doc, n);
+  // скан лёг криво: читаем выровненный снимок, а слова потом ставим на их настоящие места
+  const angle = skewOf(photo), canvas = angle ? rotated(photo, angle) : photo;
+  if (angle) photo.width = photo.height = 0;
+  const tables = gridOf(canvas);
+  eraseGrid(tables, canvas);
+  whiten(canvas);
+  const { data } = await worker.recognize(canvas, {}, { blocks: true, text: false });
+  const lines = (data.blocks ?? []).flatMap((b) => b.paragraphs.flatMap((p) => p.lines));
+  await missedCells(tables, lines, canvas, worker);
+  for (const l of lines) bullet(l);
+  tidy(lines);
+  await fixLatin(lines, canvas, eng);
+  if (angle) unskew(lines, angle, canvas.width, canvas.height);
+  canvas.width = canvas.height = 0;
+  return { n, viewport, lines };
+}
+
+// буквы, у которых прописная и строчная отличаются только высотой
+const SAME = /^[ШТСКВЗОХРУИНПГДЛМЦЧЖЭЮЯЕЫЬЪЩ]{2,}\.?,?$/;
+/** Частые ошибки чтения: похожие знаки, которые видны по соседям. */
+function tidy(lines: Line[]) {
+  // цифры той же строки (и соседних ячеек) показывают высоту прописных букв
+  const digits = lines.flatMap((l) => l.words).filter((w) => /^\d[\d.,]*$/.test(w.text.trim())).map((w) => w.bbox);
+  for (const l of lines) l.words.forEach((w, i) => {
+    const t = w.text.trim();
+    // «№» модель часто читает как «Ме» или «Ne» — таких слов нет
+    if (/^(Ме|Мe|Nе|Ne|Ng)$/.test(t)) w.text = "№";
+    // «ООО «Пример»» — три буквы, а не три нуля
+    else if (t === "000" && /^[«"“]/.test(l.words[i + 1]?.text ?? "")) w.text = "ООО";
+    // «г/м²»: маленькая двойка читается как «?», «*» или «°»
+    else if (/^[гr]\/[мm][?*°²]/.test(t)) w.text = t.replace(/^[гr]\/[мm][?*°²]/, "г/м²");
+    else if (/^(\d*)[мm][?*²](?=[,.;:)]?$)/.test(t) && (/^\d/.test(t) || /\d$/.test(l.words[i - 1]?.text.trim() ?? ""))) w.text = t.replace(/[мm][?*²]/, "м²");
+    // «шт.» прописными: у этих букв форма одна, отличается высота
+    else if (SAME.test(t)) {
+      const h = w.bbox.y1 - w.bbox.y0, mid = (w.bbox.y0 + w.bbox.y1) / 2;
+      const near = digits.filter((b) => Math.abs((b.y0 + b.y1) / 2 - mid) < h).map((b) => b.y1 - b.y0);
+      if (near.length && h < median(near) * 0.86) w.text = t.toLowerCase();
+    }
+  });
 }
 
 /**

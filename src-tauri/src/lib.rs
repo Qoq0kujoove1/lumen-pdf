@@ -22,6 +22,7 @@ mod convert;
 mod policy;
 mod seal;
 mod secure;
+mod sigsign;
 mod sigverify;
 mod update;
 
@@ -961,6 +962,20 @@ async fn verify_signature(request: Request<'_>) -> Result<sigverify::Verdict, St
     Ok(sigverify::verify(sig, data, time))
 }
 
+/// Сертификаты, которыми можно подписать (sigsign.rs): хранилище «Личное» текущего пользователя.
+#[tauri::command]
+async fn sign_certs() -> Result<Vec<sigsign::Cert>, String> {
+    sigsign::list()
+}
+
+/// Отсоединённая подпись (CMS) над телом запроса сертификатом x-cert. Пароль или токен спрашивает криптопровайдер.
+#[tauri::command]
+async fn sign_data(request: Request<'_>) -> Result<tauri::ipc::Response, String> {
+    let InvokeBody::Raw(body) = request.body() else { return Err("нет данных".into()) };
+    let id = request.headers().get("x-cert").and_then(|v| v.to_str().ok()).ok_or("не выбран сертификат")?;
+    sigsign::sign(id, body).map(tauri::ipc::Response::new)
+}
+
 /// Документ Word или Excel → PDF рядом с ним («Договор.docx» → «Договор.pdf», не перезаписывая), открыть вкладкой.
 #[tauri::command]
 async fn convert_office(app: AppHandle) -> Result<Option<FileRef>, String> {
@@ -1141,7 +1156,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![initial_files, open_pdf, read_file, save_file, open_url, recent_files, open_recent, clear_recent, system_font, app_integrity, integrity_status, update_check, update_kind, update_install, report_error, report_save, report_preview, purge_versions, secure_available, protect, unprotect, user_name, printers, print_silent, open_backups, clear_backups, open_pdfs, pick_folder, save_near, file_versions, read_version, policies, verify_signature, convert_office, folder_pdfs, open_window, take_handoff])
+        .invoke_handler(tauri::generate_handler![initial_files, open_pdf, read_file, save_file, open_url, recent_files, open_recent, clear_recent, system_font, app_integrity, integrity_status, update_check, update_kind, update_install, report_error, report_save, report_preview, purge_versions, secure_available, protect, unprotect, user_name, printers, print_silent, open_backups, clear_backups, open_pdfs, pick_folder, save_near, file_versions, read_version, policies, verify_signature, sign_certs, sign_data, convert_office, folder_pdfs, open_window, take_handoff])
         .build(tauri::generate_context!())
         .expect("не удалось запустить Lumen PDF")
         .run(|_app, _event| {

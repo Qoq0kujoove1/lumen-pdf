@@ -9,6 +9,7 @@ export const icons: Record<string, string> = {
   pen: p('<path d="M4 20c2-1 3-4 6-4s3 3 6 3 3-2 4-3"/><path d="m14 4 4 4-7 7H7v-4z"/>'),
   image: p('<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/>'),
   sign: p('<path d="M3 17c3 0 4-9 7-9 2 0 0 7 2 7s2-3 4-3 2 2 5 2"/><path d="M3 21h18"/>'),
+  fields: p('<rect x="3" y="5" width="18" height="6" rx="1.5"/><path d="M6.5 7v2"/><rect x="3" y="15" width="5" height="5" rx="1"/><path d="m4.5 17.5 1 1 1.6-2"/><path d="M11 17.5h10"/>'),
   undo: p('<path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>'),
   redo: p('<path d="m15 14 5-5-5-5"/><path d="M20 9H9a5 5 0 0 0 0 10h3"/>'),
   search: p('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>'),

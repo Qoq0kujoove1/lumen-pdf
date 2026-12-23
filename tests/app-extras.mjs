@@ -54,6 +54,20 @@ await step("имя из учётной записи — по умолчанию 
   console.log(`(${name})`);
 }));
 
+await step("подписание: список сертификатов Windows, окно, неизвестный сертификат — отказ", () => run([pdf], async (page) => {
+  const certs = await invoke(page, "sign_certs");
+  assert.ok(Array.isArray(certs), "список сертификатов не получен");
+  await page.waitForFunction(() => document.querySelector(".page .textLayer span"), { timeout: 20000 });
+  assert.equal(await page.evaluate(() => document.getElementById("esignItem").hidden), false, "пункт меню скрыт");
+  await page.evaluate(() => document.getElementById("esignItem").click());
+  await page.waitForFunction(() => document.getElementById("esignDlg").open, { timeout: 15000 });
+  const [options, off] = await page.evaluate(() => [document.getElementById("esCert").options.length, document.getElementById("esGo").disabled]);
+  assert.ok(certs.length ? options === certs.length : off, "без сертификатов кнопка «Подписать» должна быть недоступна");
+  const err = await page.evaluate(() => window.__TAURI_INTERNALS__.invoke("sign_data", new Uint8Array([1, 2, 3]), { headers: { "x-cert": "00" } }).then(() => null, String));
+  assert.ok(err, "подпись несуществующим сертификатом не отклонена");
+  console.log(`(сертификатов: ${certs.length}; ${err})`);
+}));
+
 await step("подпись и черновики зашифрованы ключом учётной записи", () => run([], async (page) => {
   // подпись, запомненная прежней версией открытым текстом, — при запуске шифруется на месте
   await page.evaluate(() => localStorage.setItem("as-pdf.signature", "data:image/png;base64,iVBORw0KGgo="));
