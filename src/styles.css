@@ -164,6 +164,15 @@ body:has(#tabbar:not([hidden])) .params, body:has(#tabbar:not([hidden])) .findba
   display: flex; align-items: center; gap: 8px; max-width: 240px; height: 34px; padding: 0 6px 0 12px; border: 1px solid transparent;
   border-bottom: 0; border-radius: 10px 10px 0 0; background: none; color: var(--ink-2); font-size: 13px; font-weight: 500; flex: none;
 }
+.tabbar > button, .tab-all { flex: none; }
+.tab-prev svg { transform: rotate(90deg); }
+.tab-next svg { transform: rotate(-90deg); }
+.tab-all { position: relative; }
+.tab-all .menu { z-index: 40; width: min(380px, calc(100vw - 24px)); max-height: min(60vh, 520px); overflow-y: auto; }
+.tab-all .menu button { display: flex; align-items: center; gap: 8px; }
+.tab-all .menu button.on { background: var(--blue-soft); color: var(--accent-text); font-weight: 600; }
+.tab-all .menu .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.tab-all .menu .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--now); flex: none; }
 .tab:hover { background: var(--paper); color: var(--ink); }
 .tab { transition: background-color .2s, color .2s, border-color .2s; }
 .tab.fresh { animation: tab-in .32s cubic-bezier(.2, .8, .2, 1); }
@@ -401,6 +410,33 @@ dialog input[type=password] { height: 42px; padding: 0 12px; border: 1px solid v
   position: absolute; left: 0; top: calc(100% + 8px); white-space: nowrap; padding: 4px 8px; border-radius: 8px;
   background: var(--solid); color: var(--on-solid); font: 500 12px var(--sans);
 }
+
+/* ---------- Шрифт надписи и правки текста ---------- */
+.fontPick { height: 30px; max-width: 160px; padding: 0 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+#etSize { width: 62px; height: 30px; padding: 0 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.styleBtns { display: flex; gap: 4px; }
+.styleBtns button { width: 30px; height: 30px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); font-family: Georgia, serif; font-size: 14px; }
+.styleBtns button.on { background: var(--solid); border-color: var(--solid); color: var(--on-solid); }
+
+/* ---------- Электронные подписи, бланки, поиск по папке ---------- */
+.sig-list { display: grid; gap: 8px; max-height: min(420px, 55vh); overflow-y: auto; }
+.sig-card { display: grid; gap: 4px; padding: 12px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--paper); }
+.sig-card b { font-size: 14px; }
+.sig-card .verdict { padding: 6px 10px; font-size: 12.5px; }
+.sig-card .verdict.warn { background: color-mix(in srgb, #E0A43A 18%, transparent); color: color-mix(in srgb, #E0A43A 45%, var(--ink)); }
+#fillName { width: 100%; height: 36px; padding: 0 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.fill-map { display: grid; gap: 4px; max-height: 200px; overflow-y: auto; margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.fill-map li { display: flex; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: 9px; background: var(--paper); }
+.fill-map li.miss { color: var(--ink-3); }
+.sheet.wide { width: min(720px, calc(100vw - 32px)); }
+#searchDlg .row { flex-wrap: nowrap; }
+#searchQuery { flex: 1; min-width: 0; height: 36px; padding: 0 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.search-results { max-height: min(420px, 50vh); }
+.search-results li { flex-direction: column; align-items: stretch; text-align: left; justify-content: flex-start; gap: 2px; cursor: pointer; padding: 8px 12px; }
+.search-results li:hover { border-color: var(--blue); }
+.search-results .snip { color: var(--ink-2); font-size: 12.5px; }
+.search-results mark { background: #FFE45C; color: #1E2A3D; border-radius: 3px; padding: 0 1px; }
+.locked { opacity: .6; }
 
 /* ---------- Замазывание ---------- */
 .param .hint { color: var(--ink-2); }

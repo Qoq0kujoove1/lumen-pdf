@@ -3,7 +3,8 @@
   "identifier": "default",
   "description": "Окно программы: базовые права и закрытие окна после вопроса о несохранённых изменениях",
   "windows": [
-    "main"
+    "main",
+    "doc-*"
   ],
   "permissions": [
     "core:default",

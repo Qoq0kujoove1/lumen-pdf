@@ -8,6 +8,7 @@ import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream, PDFRe
 import fontkit from "@pdf-lib/fontkit";
 import { cleanSave } from "./clean";
 import type { Rect } from "./textgeom";
+import { familyFor, fontBytes, type FontLoader, type TextStyle } from "./fonts";
 export type { Line } from "./lines";
 
 // ---------- Разбор потока команд ----------
@@ -321,39 +322,14 @@ function processStream(pdf: PDFDocument, data: Uint8Array, res: PDFDict | undefi
 
 // ---------- Замена строки ----------
 
-/** Шрифт для нового текста: в программе — похожий системный шрифт Windows, в браузере — Liberation Sans. */
-export type FontLoader = (file: string) => Promise<Uint8Array | null>;
-
-const SYSTEM: [RegExp, string[]][] = [
-  // [имя исходного шрифта, файлы: обычный, жирный, курсив, жирный курсив]
-  [/calibri/i, ["calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"]],
-  [/arial|helvet|liberationsans|sans/i, ["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"]],
-  [/cour|mono/i, ["cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"]],
-  [/verdana/i, ["verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"]],
-  [/tahoma/i, ["tahoma.ttf", "tahomabd.ttf", "tahoma.ttf", "tahomabd.ttf"]],
-  [/segoe/i, ["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"]],
-  [/georgia/i, ["georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"]],
-  [/times|serif|cambria|garamond|book/i, ["times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"]],
-];
-const LIBERATION = ["LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf", "LiberationSans-Italic.ttf", "LiberationSans-BoldItalic.ttf"];
-
-async function pickFont(f: FontInfo, load: FontLoader, text: string) {
-  const style = (f.bold ? 1 : 0) + (f.italic ? 2 : 0);
-  const files = SYSTEM.find(([re]) => re.test(f.base))?.[1] ?? (f.serif ? SYSTEM.at(-1)![1] : SYSTEM[1][1]);
-  const sys = await load(files[style]).catch(() => null);
-  if (sys) return sys;
-  // в Liberation Sans из pdf.js нет казахских (и других не русских) кириллических букв — тогда шрифт интерфейса Golos
-  const url = /[Ѐ-ӿ]/.test(text.replace(/[А-яЁё]/g, ""))
-    ? new URL("fonts/golos.ttf", document.baseURI).href
-    : new URL(`pdfjs/standard_fonts/${LIBERATION[style]}`, document.baseURI).href;
-  return new Uint8Array(await (await fetch(url)).arrayBuffer());
-}
+/** Оформление нового текста; не задано — как у исходной строки. */
+export type EditStyle = Partial<TextStyle> & { size?: number };
 
 /**
  * Заменяет строку на странице index (с 0) в прямоугольнике rect на newText.
  * Пустой newText — просто убрать строку.
  */
-export async function replaceText(bytes: Uint8Array, index: number, rect: Rect, newText: string, load: FontLoader) {
+export async function replaceText(bytes: Uint8Array, index: number, rect: Rect, newText: string, load: FontLoader, style: EditStyle = {}) {
   const pdf = await PDFDocument.load(bytes, { updateMetadata: false });
   pdf.registerFontkit(fontkit);
   const page = pdf.getPage(index);
@@ -375,12 +351,18 @@ export async function replaceText(bytes: Uint8Array, index: number, rect: Rect, 
   const text = newText.replace(/\s+/g, " ").trim();
   if (text) {
     const first = hits[0];
-    const font = await pdf.embedFont(await pickFont(first.font, load, newText), { subset: true });
+    // шрифт: выбранный в панели или похожий на исходный (у PDF он обычно урезан до нужных знаков)
+    const look: TextStyle = {
+      family: style.family ?? familyFor(first.font.base, first.font.serif),
+      bold: style.bold ?? first.font.bold,
+      italic: style.italic ?? first.font.italic,
+    };
+    const font = await pdf.embedFont(await fontBytes(look, load, newText), { subset: true });
     // знаков, которых нет в шрифте, fontkit не нарисует — лучше сказать сразу
     const missing = [...new Set(text)].filter((ch) => ch.trim() && !font.getCharacterSet().includes(ch.codePointAt(0)!));
     if (missing.length) throw new EditError(`в шрифте нет знаков: ${missing.join(" ")}`);
     page.drawText(text, {
-      x: first.origin[0], y: first.origin[1], size: first.size, font,
+      x: first.origin[0], y: first.origin[1], size: style.size ?? first.size, font,
       color: rgb(...first.color.map((c) => Math.min(1, Math.max(0, c))) as [number, number, number]),
       rotate: degrees(first.angle),
     });

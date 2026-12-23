@@ -5,7 +5,9 @@ import pkg from "./package.json";
 // base "./" — одна и та же сборка открывается и из Tauri, и с nginx в Docker.
 export default defineConfig({
   base: "./",
-  server: { port: 5180, strictPort: true },
+  // папки сборки Rust — десятки тысяч файлов: слежение за ними вешало дев-сервер
+  server: { port: 5180, strictPort: true, watch: { ignored: ["**/target/**", "**/dist*/**", "**/versions/**", "**/tests/shots/**"] } },
+  optimizeDeps: { entries: ["index.html", "tests/kit.ts"] },
   build: { target: "es2022", chunkSizeWarningLimit: 4000 },
   define: { __APP_VERSION__: JSON.stringify(pkg.version) },
   plugins: [{ name: "icons", transformIndexHtml: fill }],

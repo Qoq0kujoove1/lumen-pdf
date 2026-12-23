@@ -59,7 +59,8 @@ static PENDING: Mutex<Option<(String, Asset)>> = Mutex::new(None);
 
 pub fn source() -> Option<String> {
     let given = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
-    std::env::var("LUMEN_UPDATE_SOURCE").ok().and_then(|s| given(&s)).or_else(|| SOURCE.and_then(given)).or_else(registry_dir)
+    // политика IT важнее вшитого при сборке и запомненного установщиком
+    std::env::var("LUMEN_UPDATE_SOURCE").ok().and_then(|s| given(&s)).or_else(|| crate::policy::read().update_dir).or_else(|| SOURCE.and_then(given)).or_else(registry_dir)
 }
 
 #[cfg(windows)]
@@ -87,7 +88,7 @@ fn is_web(src: &str) -> bool {
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect()

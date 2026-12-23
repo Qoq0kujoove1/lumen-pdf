@@ -18,6 +18,8 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 #[cfg(target_os = "macos")]
 mod macos;
+mod convert;
+mod policy;
 mod seal;
 mod secure;
 mod update;
@@ -58,13 +60,13 @@ fn recent_path(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_data_dir().ok().map(|d| d.join("recent.json"))
 }
 
-fn remember(app: &AppHandle, path: &PathBuf) {
+fn remember(app: &AppHandle, path: &Path) {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
         return; // экспорт в картинки, текст и Word в недавние не попадает
     }
     let recent = app.state::<Recent>();
     let mut list = recent.0.lock().unwrap();
-    bump(&mut list, path.clone());
+    bump(&mut list, path.to_path_buf());
     if let Some(file) = recent_path(app) {
         let _ = fs::create_dir_all(file.parent().unwrap());
         let _ = fs::write(file, serde_json::to_vec(&*list).unwrap_or_default());
@@ -147,12 +149,20 @@ fn on_opened(app: &AppHandle, paths: Vec<PathBuf>) {
         return;
     }
     let files = pdf_args(app, paths.into_iter());
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
+    open_in_front(app, files);
+}
+
+/// Окно для открытия файлов извне: главное, а если его закрыли — любое из открытых.
+fn front_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    app.get_webview_window("main").or_else(|| app.webview_windows().into_values().next())
+}
+
+fn open_in_front(app: &AppHandle, files: Vec<FileRef>) {
+    let Some(w) = front_window(app) else { return };
+    let _ = w.unminimize();
+    let _ = w.set_focus();
     if !files.is_empty() {
-        let _ = app.emit_to("main", "lumen://open", files);
+        let _ = app.emit_to(w.label(), "lumen://open", files);
     }
 }
 
@@ -174,10 +184,10 @@ struct Dropped {
     y: f64,
 }
 
-fn on_drop(app: &AppHandle, paths: &[PathBuf], x: f64, y: f64) {
+fn on_drop(app: &AppHandle, label: &str, paths: &[PathBuf], x: f64, y: f64) {
     let ok = |p: &&PathBuf| p.is_file() && p.extension().is_some_and(|e| ["pdf", "png", "jpg", "jpeg"].iter().any(|x| e.eq_ignore_ascii_case(x)));
     let files: Vec<FileRef> = paths.iter().filter(ok).map(|p| app.state::<Files>().add(p.clone())).collect();
-    let _ = app.emit_to("main", "lumen://dropped", Dropped { files, x, y });
+    let _ = app.emit_to(label, "lumen://dropped", Dropped { files, x, y });
 }
 
 #[tauri::command]
@@ -466,6 +476,9 @@ fn integrity_status() -> seal::Status {
 /// Есть ли новая версия (update.rs). Ошибка — источник недоступен или подпись не та.
 #[tauri::command]
 async fn update_check() -> Result<update::Info, String> {
+    if policy::read().updates == Some(false) {
+        return Err("проверка обновлений выключена администратором".into());
+    }
     tauri::async_runtime::spawn_blocking(update::check).await.map_err(|e| e.to_string())?
 }
 
@@ -484,14 +497,19 @@ struct UpdateProgress {
 /// Скачивает найденное обновление (ход — событием lumen://update-progress), сверяет и запускает установку;
 /// программа закрывается, установщик откроет её снова. Документы веб-часть сохраняет до вызова.
 #[tauri::command]
-async fn update_install(app: AppHandle) -> Result<(), String> {
+async fn update_install(app: AppHandle, window: tauri::Window) -> Result<(), String> {
+    // программа закроется целиком, а сохраняет документы только это окно
+    if app.webview_windows().len() > 1 {
+        return Err("закройте остальные окна программы и нажмите «Обновить» ещё раз".into());
+    }
     let h = app.clone();
+    let label = window.label().to_string();
     let setup = tauri::async_runtime::spawn_blocking(move || {
         let mut last = 0u64;
         update::download(|done, total| {
             if done == total || done - last >= 512 * 1024 {
                 last = done;
-                let _ = h.emit_to("main", "lumen://update-progress", UpdateProgress { done, total });
+                let _ = h.emit_to(label.as_str(), "lumen://update-progress", UpdateProgress { done, total });
             }
         })
     })
@@ -803,7 +821,7 @@ const REPORT_DIR: Option<&str> = option_env!("LUMEN_REPORT_DIR");
 
 fn report_dir() -> Option<PathBuf> {
     let given = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty()).map(PathBuf::from);
-    REPORT_DIR.map(String::from).and_then(given).or_else(|| {
+    REPORT_DIR.map(String::from).and_then(given).or_else(|| policy::read().report_dir.and_then(given)).or_else(|| {
         #[cfg(windows)]
         {
             let k = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(r"Software\Lumen PDF").ok()?;
@@ -876,13 +894,12 @@ fn url_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+        if b[i] == b'%' && i + 2 < b.len()
+            && let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;
             }
-        }
         out.push(b[i]);
         i += 1;
     }
@@ -926,11 +943,136 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Главное окно. На компьютерах с 6 ГБ памяти и меньше WebView2 рисует холсты без видеокарты: на документе
+/// Политики IT (policy.rs) — веб-часть закрывает заданные настройки.
+#[tauri::command]
+fn policies() -> policy::Policies {
+    policy::read()
+}
+
+/// Документ Word или Excel → PDF рядом с ним («Договор.docx» → «Договор.pdf», не перезаписывая), открыть вкладкой.
+#[tauri::command]
+async fn convert_office(app: AppHandle) -> Result<Option<FileRef>, String> {
+    let all: Vec<&str> = convert::WORD.iter().chain(convert::EXCEL).copied().collect();
+    let Some(picked) = app.dialog().file().set_title("Документ Word или Excel").add_filter("Word и Excel", &all).blocking_pick_file() else { return Ok(None) };
+    let input = picked.into_path().map_err(|e| e.to_string())?;
+    let dir = input.parent().map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
+    let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "документ".into());
+    let output = free_path(&dir, &format!("{stem}.pdf"));
+    let (i, o) = (input.clone(), output.clone());
+    tauri::async_runtime::spawn_blocking(move || convert::to_pdf(&i, &o)).await.map_err(|e| e.to_string())??;
+    remember(&app, &output);
+    Ok(Some(app.state::<Files>().add(output)))
+}
+
+#[derive(Serialize)]
+struct FolderFile {
+    id: usize,
+    name: String,
+    /// папка внутри выбранной («Договоры\2026»), пусто — в самой выбранной
+    folder: String,
+}
+#[derive(Serialize)]
+struct FolderList {
+    folder: String,
+    files: Vec<FolderFile>,
+    /// файлов больше предела — показаны не все
+    more: bool,
+}
+const FOLDER_MAX: usize = 3000;
+
+/// PDF в выбранной папке и вложенных (до 8 уровней) — для поиска по всем документам папки.
+#[tauri::command]
+async fn folder_pdfs(app: AppHandle) -> Option<FolderList> {
+    let root = app.dialog().file().set_title("Где искать").blocking_pick_folder()?.into_path().ok()?;
+    let (found, more) = find_pdfs(&root, FOLDER_MAX);
+    let files = found
+        .into_iter()
+        .map(|p| {
+            let folder = p.parent().and_then(|d| d.strip_prefix(&root).ok()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+            let r = app.state::<Files>().add(p);
+            FolderFile { id: r.id, name: r.name, folder }
+        })
+        .collect();
+    Some(FolderList { folder: root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), files, more })
+}
+
+/// PDF в папке и вложенных до 8 уровней (скрытые «.папки» пропускаем); true — файлов больше max.
+fn find_pdfs(root: &Path, max: usize) -> (Vec<PathBuf>, bool) {
+    let mut found = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let mut list: Vec<_> = entries.flatten().collect();
+        list.sort_by_key(|e| e.file_name());
+        for e in list {
+            let p = e.path();
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_dir() && depth < 8 && !e.file_name().to_string_lossy().starts_with('.') {
+                stack.push((p, depth + 1));
+            } else if t.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")) {
+                if found.len() >= max {
+                    return (found, true);
+                }
+                found.push(p);
+            }
+        }
+    }
+    (found, false)
+}
+
+/// Документ вкладки, который переезжает в новое окно: байты (с несохранёнными правками), имя, файл на диске.
+struct Handoff {
+    bytes: Vec<u8>,
+    name: String,
+    id: Option<usize>,
+    dirty: bool,
+}
+#[derive(Default)]
+struct Handoffs(Mutex<HashMap<u32, Handoff>>);
+
+#[derive(Serialize)]
+struct HandoffMeta {
+    name: String,
+    id: Option<usize>,
+    dirty: bool,
+}
+
+/// Вкладка → отдельное окно: тело запроса — байты документа, x-name, x-id (файл на диске), x-dirty.
+/// Команда асинхронная: из обычной создание окна на Windows зависает.
+#[tauri::command]
+async fn open_window(app: AppHandle, request: Request<'_>) -> Result<(), String> {
+    let InvokeBody::Raw(bytes) = request.body() else { return Err("нет документа".into()) };
+    let header = |k: &str| request.headers().get(k).and_then(|v| v.to_str().ok()).map(url_decode);
+    let name = header("x-name").unwrap_or_else(|| "документ.pdf".into());
+    let id = header("x-id").and_then(|v| v.parse().ok());
+    let dirty = header("x-dirty").as_deref() == Some("1");
+    let key = {
+        let handoffs = app.state::<Handoffs>();
+        let mut map = handoffs.0.lock().unwrap();
+        let key = (1..).find(|k| !map.contains_key(k) && app.get_webview_window(&format!("doc-{k}")).is_none()).unwrap();
+        map.insert(key, Handoff { bytes: bytes.clone(), name, id, dirty });
+        key
+    };
+    create_window(&app, &format!("doc-{key}"), tauri::WebviewUrl::App(format!("index.html?handoff={key}").into())).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Новое окно забирает свой документ (один раз): ответ — сведения (JSON), нулевой байт, байты документа.
+#[tauri::command]
+fn take_handoff(handoffs: State<'_, Handoffs>, key: u32) -> Result<Response, String> {
+    let h = handoffs.0.lock().unwrap().remove(&key).ok_or("документ уже открыт")?;
+    let meta = serde_json::to_string(&HandoffMeta { name: h.name, id: h.id, dirty: h.dirty }).map_err(|e| e.to_string())?;
+    let mut out = meta.into_bytes();
+    out.push(0);
+    out.extend_from_slice(&h.bytes);
+    Ok(Response::new(out))
+}
+
+/// Главное и новые окна. На компьютерах с 6 ГБ памяти и меньше WebView2 рисует холсты без видеокарты: на документе
 /// в 200 страниц это минус ~15 % памяти. На маленьком экране окно сразу развёрнуто (1366×768 у многих ноутбуков).
-fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
+fn create_window(app: &AppHandle, label: &str, url: tauri::WebviewUrl) -> tauri::Result<tauri::WebviewWindow> {
     let small = app.primary_monitor()?.is_some_and(|m| (m.size().height as f64 / m.scale_factor()) < 900.0);
-    let builder = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
+    let builder = tauri::WebviewWindowBuilder::new(app, label, url)
         .title("Lumen PDF")
         .inner_size(1280.0, 800.0)
         .min_inner_size(720.0, 480.0)
@@ -945,8 +1087,7 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
         }
         builder.additional_browser_args(&args)
     };
-    builder.build()?;
-    Ok(())
+    builder.build()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -957,18 +1098,12 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             let cwd = PathBuf::from(cwd);
             let files = pdf_args(app, args.into_iter().skip(1).map(|a| cwd.join(a)));
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.set_focus();
-            }
-            if !files.is_empty() {
-                let _ = app.emit_to("main", "lumen://open", files);
-            }
+            open_in_front(app, files);
         }))
         .on_window_event(|window, event| {
             if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) = event {
                 let k = window.scale_factor().unwrap_or(1.0);
-                on_drop(window.app_handle(), paths, position.x / k, position.y / k);
+                on_drop(window.app_handle(), window.label(), paths, position.x / k, position.y / k);
             }
         })
         .plugin(tauri_plugin_dialog::init())
@@ -977,6 +1112,7 @@ pub fn run() {
         .manage(Recent::default())
         .manage(Backed::default())
         .manage(Opened::default())
+        .manage(Handoffs::default())
         .setup(|app| {
             migrate_legacy(app);
             if let Some(dir) = backups_dir(app.handle()) {
@@ -986,14 +1122,14 @@ pub fn run() {
             if let Some(list) = recent_path(app.handle()).and_then(|f| fs::read(f).ok()).and_then(|b| serde_json::from_slice::<Vec<PathBuf>>(&b).ok()) {
                 *app.state::<Recent>().0.lock().unwrap() = list.into_iter().take(RECENT_MAX).collect();
             }
-            create_main_window(app)?;
+            create_window(app.handle(), "main", tauri::WebviewUrl::default())?;
             let handle = app.handle().clone();
             seal::spawn(move |s| {
-                let _ = handle.emit_to("main", "lumen://integrity", s);
+                let _ = handle.emit("lumen://integrity", s); // всем окнам
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![initial_files, open_pdf, read_file, save_file, open_url, recent_files, open_recent, clear_recent, system_font, app_integrity, integrity_status, update_check, update_kind, update_install, report_error, report_save, report_preview, purge_versions, secure_available, protect, unprotect, user_name, printers, print_silent, open_backups, clear_backups, open_pdfs, pick_folder, save_near, file_versions, read_version])
+        .invoke_handler(tauri::generate_handler![initial_files, open_pdf, read_file, save_file, open_url, recent_files, open_recent, clear_recent, system_font, app_integrity, integrity_status, update_check, update_kind, update_install, report_error, report_save, report_preview, purge_versions, secure_available, protect, unprotect, user_name, printers, print_silent, open_backups, clear_backups, open_pdfs, pick_folder, save_near, file_versions, read_version, policies, convert_office, folder_pdfs, open_window, take_handoff])
         .build(tauri::generate_context!())
         .expect("не удалось запустить Lumen PDF")
         .run(|_app, _event| {
@@ -1012,6 +1148,21 @@ mod tests {
     fn backup_name_keeps_stem_and_extension() {
         let n = backup_name(&Path::new("Документы").join("Договор.pdf"));
         assert!(n.starts_with("Договор (20") && n.ends_with(").pdf"), "{n}");
+    }
+
+    #[test]
+    fn find_pdfs_walks_subfolders_and_stops_at_limit() {
+        let dir = std::env::temp_dir().join(format!("lumen-pdf-find-{}", std::process::id()));
+        fs::create_dir_all(dir.join("Договоры/2026")).unwrap();
+        fs::create_dir_all(dir.join(".скрытая")).unwrap();
+        for f in ["a.pdf", "b.PDF", "c.docx", "Договоры/2026/d.pdf", ".скрытая/e.pdf"] {
+            fs::write(dir.join(f), b"x").unwrap();
+        }
+        let (all, more) = find_pdfs(&dir, 100);
+        let (two, cut) = find_pdfs(&dir, 2);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((all.len(), more), (3, false), "{all:?}");
+        assert_eq!((two.len(), cut), (2, true));
     }
 
     #[test]

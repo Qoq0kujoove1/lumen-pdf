@@ -36,7 +36,6 @@ async function run(args, fn) {
   try { await fn(page); } finally { b.disconnect(); kill(); await new Promise((r) => setTimeout(r, 1000)); }
 }
 const invoke = (page, cmd, args) => page.evaluate((c, a) => window.__TAURI_INTERNALS__.invoke(c, a), cmd, args);
-const settings = (page) => page.evaluate(() => JSON.parse(localStorage.getItem("as-pdf.settings") || "{}"));
 
 let failed = false;
 const step = async (name, fn) => {

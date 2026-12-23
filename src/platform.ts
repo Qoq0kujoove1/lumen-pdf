@@ -140,3 +140,30 @@ export const updateInstall = () => invoke("update_install");
 
 /** SHA-256 файла программы (только в программе). */
 export const appIntegrity = () => (desktop ? invoke<{ path: string; sha256: string }>("app_integrity") : Promise.resolve(null));
+
+/** Политики IT из реестра (HKLM/HKCU\Software\Policies\Lumen PDF); в браузере их нет. */
+export type Policies = { autosave?: boolean | null; remember_signature?: boolean | null; updates?: boolean | null; department?: string | null; update_dir?: string | null; report_dir?: string | null };
+export const policies = async (): Promise<Policies> => (desktop ? invoke<Policies>("policies") : {});
+
+/** Документ Word или Excel → PDF рядом с ним (Office или LibreOffice на компьютере). null — отменили выбор. */
+export async function convertOffice(): Promise<Opened | null> {
+  const r = await invoke<FileRef | null>("convert_office");
+  return r ? fromRef(r) : null;
+}
+
+/** PDF в выбранной папке и вложенных: номер файла, имя, подпапка. null — отменили. */
+export type FolderFile = { id: number; name: string; folder: string };
+export const folderPdfs = () => invoke<{ folder: string; files: FolderFile[]; more: boolean } | null>("folder_pdfs");
+export const readFileRef = async (f: { id: number; name: string }) => new Uint8Array(await invoke<ArrayBuffer>("read_file", { id: f.id }));
+
+/** Документ вкладки — в новое окно программы (байты с несохранёнными правками, имя, файл на диске). */
+export const openWindow = (bytes: Uint8Array, name: string, id: number | undefined, dirty: boolean) =>
+  invoke("open_window", bytes, { headers: { "x-name": encodeURIComponent(name), "x-id": id === undefined ? "" : String(id), "x-dirty": dirty ? "1" : "0" } });
+
+/** Новое окно забирает свой документ: сведения и байты. */
+export async function takeHandoff(key: number) {
+  const all = new Uint8Array(await invoke<ArrayBuffer>("take_handoff", { key }));
+  const zero = all.indexOf(0);
+  const meta = JSON.parse(new TextDecoder().decode(all.subarray(0, zero))) as { name: string; id: number | null; dirty: boolean };
+  return { ...meta, bytes: all.slice(zero + 1) };
+}

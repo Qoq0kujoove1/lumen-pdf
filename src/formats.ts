@@ -1,7 +1,7 @@
 // Экспорт в другие форматы. Всё считается на этом компьютере, без сети.
 // Текст разбираем по положению на странице: строки → абзацы (по расстоянию между строками), заголовки
-// (по размеру шрифта), ячейки таблиц (по широким промежуткам в строке). Вёрстка и картинки в текстовые
-// форматы не переносятся — для этого есть экспорт картинками.
+// (по размеру шрифта), ячейки таблиц (по широким промежуткам в строке). Вёрстка и картинки в эти
+// форматы не переносятся; Word и веб-страница с вёрсткой — в layout.ts и rich.ts.
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import type { TextItem } from "pdfjs-dist/types/src/display/api";
 import { renderPage, toBlob } from "./export";
@@ -11,7 +11,8 @@ import { columnOrder } from "./columns";
 export type Progress = (done: number, total: number) => void;
 export type Block = { kind: "h1" | "h2" | "p"; text: string };
 /** Страница: абзацы и заголовки — для текстовых форматов; строки, разбитые на ячейки, — для таблиц. */
-export type PageText = { blocks: Block[]; rows: string[][] };
+/** merges — объединённые ячейки таблиц: [строка, столбец, последняя строка, последний столбец] с 0. */
+export type PageText = { blocks: Block[]; rows: string[][]; merges?: [number, number, number, number][] };
 
 type Line = { text: string; cells: string[]; size: number; y: number; boxes: { text: string; x0: number; x1: number }[] };
 
@@ -118,37 +119,6 @@ export function toMarkdown(pages: PageText[]) {
   return new Blob([pages.map((p) => p.blocks.map(md).join("\n\n")).join("\n\n---\n\n") + "\n"], { type: "text/markdown;charset=utf-8" });
 }
 
-export function toHtml(pages: PageText[], title: string) {
-  const tag = (b: Block) => `<${b.kind}>${esc(b.text)}</${b.kind}>`;
-  const body = pages.map((p, i) => `<section aria-label="Страница ${i + 1}">\n${p.blocks.map(tag).join("\n")}\n</section>`).join("\n<hr>\n");
-  return new Blob([`<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
-<style>body{max-width:760px;margin:40px auto;padding:0 16px;font:16px/1.6 "Segoe UI",Arial,sans-serif;color:#1e2a3d}h1,h2{font-family:Georgia,"Times New Roman",serif;line-height:1.2}hr{border:0;border-top:1px solid #dde2ea;margin:32px 0}</style>
-</head><body>
-${body}
-</body></html>
-`], { type: "text/html;charset=utf-8" });
-}
-
-// ---------- Word (.docx) ----------
-export function toDocx(pages: PageText[]) {
-  const para = (b: Block) => `<w:p>${b.kind === "p" ? "" : `<w:pPr><w:pStyle w:val="${b.kind === "h1" ? "Heading1" : "Heading2"}"/></w:pPr>`}<w:r><w:t xml:space="preserve">${esc(b.text)}</w:t></w:r></w:p>`;
-  const brk = `<w:p><w:r><w:br w:type="page"/></w:r></w:p>`;
-  const body = pages.map((p) => p.blocks.map(para).join("")).join(brk);
-  const W = `xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"`;
-  const R = `xmlns="http://schemas.openxmlformats.org/package/2006/relationships"`;
-  const OD = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-  const heading = (id: string, name: string, sz: number, before: number) =>
-    `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${name}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="${before}" w:after="120"/><w:outlineLvl w:val="${id === "Heading1" ? 0 : 1}"/></w:pPr><w:rPr><w:rFonts w:ascii="Cambria" w:hAnsi="Cambria" w:cs="Cambria"/><w:b/><w:sz w:val="${sz}"/></w:rPr></w:style>`;
-  return zip([
-    { name: "[Content_Types].xml", data: `${XML}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>` },
-    { name: "_rels/.rels", data: `${XML}<Relationships ${R}><Relationship Id="rId1" Type="${OD}/officeDocument" Target="word/document.xml"/></Relationships>` },
-    { name: "word/_rels/document.xml.rels", data: `${XML}<Relationships ${R}><Relationship Id="rId1" Type="${OD}/styles" Target="styles.xml"/></Relationships>` },
-    { name: "word/styles.xml", data: `${XML}<w:styles ${W}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri" w:eastAsia="Calibri"/><w:sz w:val="22"/><w:lang w:val="ru-RU"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="120" w:line="264" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>${heading("Heading1", "heading 1", 32, 360)}${heading("Heading2", "heading 2", 26, 240)}</w:styles>` },
-    { name: "word/document.xml", data: `${XML}<w:document ${W}><w:body>${body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="850" w:bottom="1134" w:left="1701" w:header="709" w:footer="709" w:gutter="0"/></w:sectPr></w:body></w:document>` },
-  ], "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
-}
-
 // ---------- OpenDocument (.odt) — LibreOffice, «Р7-Офис», МойОфис ----------
 export function toOdt(pages: PageText[]) {
   const NS = `xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"`;
@@ -202,8 +172,15 @@ const colName = (i: number) => { let s = ""; for (i++; i; i = Math.floor((i - 1)
 
 export function toXlsx(pages: PageText[]) {
   // каждая страница — свой лист; если страниц очень много — всё на одном листе, между страницами пустая строка
-  const sheets = pages.length <= 100 ? pages.map((p, i) => ({ name: `Стр. ${i + 1}`, rows: p.rows })) : [{ name: "Документ", rows: pages.flatMap((p) => [...p.rows, []]) }];
-  const sheetXml = (rows: string[][]) => {
+  let offset = 0;
+  const sheets = pages.length <= 100
+    ? pages.map((p, i) => ({ name: `Стр. ${i + 1}`, rows: p.rows, merges: p.merges ?? [] }))
+    : [{
+      name: "Документ",
+      rows: pages.flatMap((p) => [...p.rows, []]),
+      merges: pages.flatMap((p) => { const m = (p.merges ?? []).map(([a, b, c, d]) => [a + offset, b, c + offset, d] as [number, number, number, number]); offset += p.rows.length + 1; return m; }),
+    }];
+  const sheetXml = (rows: string[][], merges: [number, number, number, number][]) => {
     const widths = new Map<number, number>();
     const data = rows.map((r, ri) => `<row r="${ri + 1}">${r.map((v, ci) => {
       widths.set(ci, Math.max(widths.get(ci) ?? 8, Math.min(60, v.length + 2)));
@@ -212,7 +189,8 @@ export function toXlsx(pages: PageText[]) {
       return num !== null ? `<c r="${ref}"><v>${num}</v></c>` : `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${esc(v)}</t></is></c>`;
     }).join("")}</row>`).join("");
     const cols = widths.size ? `<cols>${[...widths].sort((a, b) => a[0] - b[0]).map(([i, w]) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join("")}</cols>` : "";
-    return `${XML}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${cols}<sheetData>${data}</sheetData></worksheet>`;
+    const merged = merges.length ? `<mergeCells count="${merges.length}">${merges.map(([r0, c0, r1, c1]) => `<mergeCell ref="${colName(c0)}${r0 + 1}:${colName(c1)}${r1 + 1}"/>`).join("")}</mergeCells>` : "";
+    return `${XML}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${cols}<sheetData>${data}</sheetData>${merged}</worksheet>`;
   };
   const OD = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
   const R = `xmlns="http://schemas.openxmlformats.org/package/2006/relationships"`;
@@ -222,7 +200,7 @@ export function toXlsx(pages: PageText[]) {
     { name: "xl/workbook.xml", data: `${XML}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${OD}"><sheets>${sheets.map((s, i) => `<sheet name="${esc(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>` },
     { name: "xl/_rels/workbook.xml.rels", data: `${XML}<Relationships ${R}>${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${OD}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}<Relationship Id="rIdS" Type="${OD}/styles" Target="styles.xml"/></Relationships>` },
     { name: "xl/styles.xml", data: `${XML}<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>` },
-    ...sheets.map((s, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, data: sheetXml(s.rows) })),
+    ...sheets.map((s, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, data: sheetXml(s.rows, s.merges) })),
   ], "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
 }
 

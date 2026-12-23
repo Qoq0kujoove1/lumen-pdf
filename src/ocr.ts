@@ -88,7 +88,7 @@ export function suspicious(w: Word) {
  */
 export function preferLatin(w: Word, eng: string, engConf: number, latinNearby: boolean) {
   const e = core(eng);
-  if (!/[A-Za-z]/.test(e) || CYR.test(e) || !/^[A-Za-z0-9.,:;\-\/&%@()'"]+$/.test(e) || e === asLatin(core(w.text))) return false;
+  if (!/[A-Za-z]/.test(e) || CYR.test(e) || !/^[A-Za-z0-9.,:;\-/&%@()'"]+$/.test(e) || e === asLatin(core(w.text))) return false;
   if (lookalike(core(w.text))) return engConf >= 70 && (engConf > w.confidence + 5 || (latinNearby && engConf >= w.confidence - 5));
   // невнятное кириллическое слово: латиница — только среди латинских слов и с уверенным прочтением
   // (иначе слова незнакомого модели языка, например казахского, превращались в «Keningik»)

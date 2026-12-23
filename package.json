@@ -1,6 +1,6 @@
 {
   "name": "lumen-pdf",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Lumen PDF — просмотр и редактирование PDF для сотрудников",
   "scripts": {
     "assets": "node scripts/copy-assets.mjs",
@@ -8,7 +8,9 @@
     "build": "npm run assets && tsc && vite build",
     "preview": "vite preview --port 5181",
     "test": "node tests/e2e.mjs",
-    "fixtures": "node tests/make-fixtures.mjs"
+    "fixtures": "node tests/make-fixtures.mjs",
+    "lint": "oxlint src tests && cd src-tauri && cargo clippy --lib -- -D warnings",
+    "lint:js": "oxlint src tests"
   },
   "author": "Alexey Komaritsky",
   "license": "MIT",
@@ -25,6 +27,7 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.13.0",
+    "oxlint": "1.98.0",
     "playwright": "1.49.1",
     "puppeteer-core": "25.19.0",
     "typescript": "7.0.2",

@@ -1,1 +1,5 @@
 *.sh text eol=lf
+# двоичные: замена концов строк ломает подписанные PDF (подпись считает байты)
+*.pdf binary
+*.xlsx binary
+tests/fixtures/*.csv -text

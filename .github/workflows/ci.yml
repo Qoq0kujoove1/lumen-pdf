@@ -26,13 +26,20 @@ jobs:
       - run: pip install pillow openpyxl
       - name: Типы и сборка
         run: npm run build
+      - name: Линтер (Oxlint)
+        run: npm run lint:js
       - name: Тесты Rust
         working-directory: src-tauri
         run: cargo test --lib
+      - name: Clippy
+        working-directory: src-tauri
+        run: cargo clippy --lib -- -D warnings
       - name: Умная заливка
         run: node tests/inpaint.test.ts
       - name: Печать — одна страница на лист
         run: node tests/print-pages.mjs
+      - name: История отмены — только изменённое
+        run: node tests/undo.test.ts
       - name: Сквозные тесты в Chrome
         shell: bash
         env:

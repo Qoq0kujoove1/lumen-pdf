@@ -7,6 +7,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' blob: data: ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Lumen PDF</title>
   <link rel="icon" href="./icon.png" type="image/png">
+  <link rel="resource" type="application/l10n" href="./l10n/locale.json">
 </head>
 <body>
   <div id="app">
@@ -60,12 +61,17 @@
             <button data-export="compress">Сжать файл…</button>
             <button data-export="compare">Сравнить с другой версией…</button>
             <button data-export="versions" id="versionsItem">Версии файла…</button>
+            <button data-export="signatures">Электронные подписи…</button>
+            <button data-export="window" id="windowItem">Открыть в отдельном окне</button>
             <hr><small class="menu-title">Страницы и файлы</small>
             <button data-export="numbers">Нумерация и колонтитулы…</button>
             <button data-export="watermark">Водяной знак…</button>
             <button data-export="split">Разделить на части…</button>
             <button data-export="merge">Объединить с другими PDF…</button>
             <button data-export="batch">Обработать несколько файлов…</button>
+            <button data-export="fill">Заполнить бланк из Excel…</button>
+            <button data-export="folder">Поиск по PDF в папке…</button>
+            <button data-export="office" id="officeItem">Word или Excel → PDF…</button>
             <hr>
             <button data-export="export">Экспорт в другие форматы…<kbd>Ctrl+E</kbd></button>
             <button data-export="print">Печать…<kbd>Ctrl+P</kbd></button>
@@ -82,13 +88,18 @@
       <div class="param" data-for="freetext">
         <span>Цвет</span><div class="swatches" data-param="freetext"></div>
         <span>Размер</span><input type="range" min="8" max="72" value="14" id="ftSize"><output id="ftSizeOut">14</output>
+        <span>Шрифт</span><select id="ftFont" class="fontPick" title="Шрифт новой и выделенной надписи"></select>
+        <div class="styleBtns"><button type="button" id="ftBold" title="Жирный"><b>Ж</b></button><button type="button" id="ftItalic" title="Курсив"><i>К</i></button></div>
       </div>
       <div class="param" data-for="ink">
         <span>Цвет</span><div class="swatches" data-param="ink"></div>
         <span>Толщина</span><input type="range" min="1" max="20" value="2" id="inkSize"><output id="inkSizeOut">2</output>
       </div>
       <div class="param" data-for="edittext">
-        <span>Щёлкните строку · <b>Enter</b> — сохранить · <b>Esc</b> — отмена</span>
+        <span>Шрифт</span><select id="etFont" class="fontPick" title="Шрифт исправленной строки"><option value="">Как в строке</option></select>
+        <span>Размер</span><input type="number" id="etSize" min="4" max="144" step="0.5" title="Размер, пт">
+        <div class="styleBtns"><button type="button" id="etBold" title="Жирный"><b>Ж</b></button><button type="button" id="etItalic" title="Курсив"><i>К</i></button></div>
+        <span class="hint">Щёлкните строку · <b>Enter</b> — сохранить · <b>Esc</b> — отмена</span>
       </div>
       <div class="param" data-for="comment">
         <span>Щёлкните на странице · <b id="commentAuthor"></b></span>
@@ -123,7 +134,13 @@
     </div>
 
     <div class="tabbar" id="tabbar" hidden>
+      <button class="icon small tab-prev" id="tabPrev" title="Предыдущий документ (Ctrl+Shift+Tab)" hidden>{{down}}</button>
       <div class="tablist" id="tabList" role="tablist"></div>
+      <button class="icon small tab-next" id="tabNext" title="Следующий документ (Ctrl+Tab)" hidden>{{down}}</button>
+      <div class="tab-all" id="tabAllWrap" hidden>
+        <button class="btn ghost small" id="tabAll" title="Все открытые документы"></button>
+        <div class="menu" id="tabAllMenu" hidden></div>
+      </div>
       <button class="icon small" id="tabNew" title="Открыть ещё файл (Ctrl+O)">{{plus}}</button>
     </div>
 
@@ -170,6 +187,10 @@
               <button class="btn ghost" id="fromImages">{{image}}<span>PDF из картинок</span></button>
               <button class="btn ghost" id="emptyBatch">{{plus}}<span>Несколько файлов</span></button>
             </div>
+            <div class="row">
+              <button class="btn ghost" id="emptyOffice">{{open}}<span>Word или Excel → PDF</span></button>
+              <button class="btn ghost" id="emptyFolder">{{search}}<span>Поиск в папке</span></button>
+            </div>
           </div>
           <div class="recent" id="recent" hidden>
             <header><b>Недавние файлы</b><button class="btn ghost small" id="recentClear">Очистить список</button></header>
@@ -206,6 +227,13 @@
           <span><b>Это скан.</b> Текст пока не выделяется и не ищется.</span>
           <button class="btn primary small" id="scanOcr">Распознать текст</button>
           <button class="icon small" id="scanClose" title="Скрыть">{{close}}</button>
+        </div>
+
+        <div class="scan-banner glass" id="sigBanner" hidden>
+          {{shield}}
+          <span id="sigBannerText"></span>
+          <button class="btn primary small" id="sigOpen">Подробнее</button>
+          <button class="icon small" id="sigClose" title="Скрыть">{{close}}</button>
         </div>
 
         <div class="scan-banner glass" id="draftBanner" hidden>
@@ -457,6 +485,45 @@
           <button class="btn ghost" value="cancel">Отмена</button>
           <button class="btn primary" value="ok">Разделить</button>
         </footer>
+      </form>
+    </dialog>
+
+    <dialog class="sheet" id="sigDlg">
+      <form method="dialog">
+        <header><h2>Электронные подписи</h2><button class="icon small" value="cancel" title="Закрыть">{{close}}</button></header>
+        <div class="sig-list" id="sigList"></div>
+        <p class="note-text">Проверяется, что документ не изменён после подписи и что подпись сделана ключом из сертификата подписанта. Доверие к самому сертификату (выдан ли он вашим удостоверяющим центром, не отозван ли) здесь не проверяется — это делает программа электронной подписи организации (КриптоПро и т. п.).</p>
+      </form>
+    </dialog>
+
+    <dialog class="sheet" id="fillDlg">
+      <form method="dialog">
+        <header><h2>Заполнить бланк из Excel</h2><button class="icon small" value="cancel" title="Закрыть">{{close}}</button></header>
+        <p>Открытый PDF — бланк. Первая строка таблицы — названия полей: столбец с тем же названием заполняет поле. Каждая строка таблицы — готовый документ.</p>
+        <div class="row-between"><span class="muted" id="fillFile">Таблица не выбрана</span><button type="button" class="btn ghost small" id="fillPick">Выбрать таблицу…</button></div>
+        <input type="file" id="fillInput" accept=".xlsx,.csv,.txt" hidden>
+        <ul class="fill-map" id="fillMap"></ul>
+        <label class="field" id="fillNameRow" hidden><span>Имя файла — по столбцу</span><select id="fillName"></select></label>
+        <div class="seg" id="fillOut"><button type="button" data-v="files" class="on">Отдельными файлами</button><button type="button" data-v="one">Одним PDF</button></div>
+        <label class="switch"><span><b>Закрепить заполненное</b><small>Поля станут частью страницы, их уже не изменить</small></span><input type="checkbox" id="fillFlatten"><i></i></label>
+        <footer>
+          <button class="btn ghost" value="cancel">Отмена</button>
+          <button class="btn primary" value="ok" id="fillGo" disabled>Заполнить</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog class="sheet wide" id="searchDlg">
+      <form method="dialog">
+        <header><h2>Поиск по PDF в папке</h2><button class="icon small" value="cancel" title="Закрыть">{{close}}</button></header>
+        <div class="row">
+          <input type="search" id="searchQuery" placeholder="Что найти: номер договора, фамилия, фраза" autocomplete="off">
+          <button type="button" class="btn primary small" id="searchGo">Найти</button>
+        </div>
+        <div class="row-between"><span class="muted" id="searchWhere">Папка не выбрана</span><button type="button" class="btn ghost small" id="searchPick">Выбрать папку…</button></div>
+        <input type="file" id="searchInput" webkitdirectory multiple hidden>
+        <small class="muted" id="searchState"></small>
+        <ol class="file-list search-results" id="searchResults"></ol>
       </form>
     </dialog>
 

@@ -9,7 +9,7 @@ import {
   getDocument,
   type PDFDocumentProxy,
 } from "pdfjs-dist";
-import { EventBus, LinkTarget, PDFFindController, PDFLinkService, PDFViewer, RenderingStates, ScrollMode, SpreadMode } from "pdfjs-dist/web/pdf_viewer.mjs";
+import { EventBus, GenericL10n, LinkTarget, PDFFindController, PDFLinkService, PDFViewer, RenderingStates, ScrollMode, SpreadMode } from "pdfjs-dist/web/pdf_viewer.mjs";
 import workerUrl from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
 import * as pages from "./pages";
 import * as fmt from "./formats";
@@ -23,7 +23,9 @@ import { LEVELS, compress, type Level } from "./compress";
 import { diffWords, docWords, type Hunk } from "./compare";
 import { rewriteClean } from "./clean";
 import { pageLines, type Line } from "./lines";
-import { historyBudget, lowMemory, maxCanvasPixels, printDpi } from "./perf";
+import { FAMILIES, cssFamily, type TextStyle } from "./fonts";
+import { historyBudget, lowMemory, maxCanvasPixels } from "./perf";
+import { UndoHistory } from "./undo";
 import { ACCENTS, applyLook, loadSettings, onSystemTheme, saveSettings, type Settings } from "./settings";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { appIntegrity, integrityStatus, purgeVersions, reportError, reportPreview, reportSave, systemFont, userName, updateCheck, updateInstall, updateKind, type SealStatus, type UpdateInfo } from "./platform";
@@ -36,6 +38,8 @@ import { zip } from "./zip";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { adoptDraft, draftBytes, dropDraft, dropSessionDrafts, orphanDrafts, putDraft } from "./drafts";
+import { convertOffice, folderPdfs, openWindow, policies, readFileRef, takeHandoff, type Policies } from "./platform";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { baseName, clearBackups, clearRecent, desktop, fileVersions, initialFiles, isImage, isPdf, openBackups, openPdfDialog, openPdfsDialog, openRecent, openUrl, pickFolder, readBytes, readRefs, readVersion, recentFiles, saveFile, saveNear, type VersionItem } from "./platform";
 
 GlobalWorkerOptions.workerSrc = workerUrl;
@@ -46,6 +50,36 @@ const $$ = <T extends HTMLElement = HTMLElement>(sel: string, root: ParentNode =
 
 // ---------- Настройки: тема, акцент, масштаб, листание ----------
 let settings = loadSettings();
+
+// ---------- Политики IT (реестр, policy.rs) ----------
+// Заданное администратором подставляем в настройки и закрываем от правки; в свои настройки пользователя не пишем
+let policy: Policies = {};
+const ownSettings: Partial<Settings> = {};
+const policyReady = policies().then((p) => {
+  policy = p;
+  if (p.autosave != null) { ownSettings.autosave = settings.autosave; settings.autosave = p.autosave; }
+  if (p.department) { ownSettings.dept = settings.dept; settings.dept = p.department; }
+  if (p.remember_signature === false) try { localStorage.removeItem(SIGN_KEY); } catch { /* уже нет */ }
+  renderSettings();
+}).catch(console.error);
+function lockByPolicy() {
+  const lock = (el: HTMLInputElement, on: boolean) => {
+    el.disabled = on;
+    const row = el.closest<HTMLElement>("label")!;
+    row.classList.toggle("locked", on);
+    row.title = on ? "Задано администратором" : "";
+  };
+  lock(document.querySelector<HTMLInputElement>('[data-set="autosave"]')!, policy.autosave != null);
+  lock(document.querySelector<HTMLInputElement>('[data-set="dept"]')!, !!policy.department);
+  const remember = $<HTMLInputElement>("signRemember");
+  remember.closest("label")!.hidden = policy.remember_signature === false;
+  if (policy.remember_signature === false) remember.checked = false;
+  if (policy.updates === false) {
+    ($("updCheck") as HTMLButtonElement).disabled = true;
+    $("updSource").textContent = "Проверка обновлений выключена администратором";
+  }
+}
+
 applyLook(settings);
 onSystemTheme(() => applyLook(settings));
 
@@ -80,6 +114,8 @@ const eventBus = new EventBus();
 // Ссылки из PDF — только в новом окне и без доступа к нашему окну.
 const linkService = new PDFLinkService({ eventBus, externalLinkTarget: LinkTarget.BLANK, externalLinkRel: "noopener noreferrer nofollow" });
 const findController = new PDFFindController({ eventBus, linkService });
+// подписи pdf.js у пометок (кнопки, подсказки, диктор): public/l10n/ru.ftl, чего там нет — по-английски
+const l10n = new GenericL10n("ru");
 const viewer = new PDFViewer({
   container,
   viewer: $<HTMLDivElement>("viewer"),
@@ -92,7 +128,9 @@ const viewer = new PDFViewer({
   annotationEditorHighlightColors: "yellow=#FFE45C,green=#7CE38B,blue=#7CC4FA,pink=#FF8FC0,red=#FF6B6B",
   imageResourcesPath: ASSETS + "images/",
   maxCanvasPixels, // на слабых компьютерах страница не рисуется крупнее 8 Мп — дальше растягивается и дорисовывается видимый кусок
+  l10n, // подсказки у пометок по-русски
 });
+l10n.translate(container); // переданный словарь pdf.js сам к странице не подключает
 linkService.setViewer(viewer);
 
 const thumbs = new Thumbs($("thumbs"), {
@@ -123,13 +161,19 @@ let dirty = false; // есть несохранённые изменения
 let rev = 0; // счётчик правок: автосохранение снимает «несохранено», только если за время записи правок не было
 let autoSavedAt = ""; // время последнего автосохранения текущего документа
 let selection: number[] = [];
-type HistoryItem = { bytes: Uint8Array; page: number; label: string };
-let history: HistoryItem[] = []; // для отмены операций со страницами; у каждой вкладки своя
+// для отмены операций со страницами; у каждой вкладки своя. Хранит не копии, а общие куски байтов (undo.ts)
+let history = new UndoHistory();
 let loadedBytes: Uint8Array = new Uint8Array(); // с чего открыт текущий документ: без новых пометок его и храним во вкладке
 let editorUndo = false, editorRedo = false;
 
-const openPdfJs = (bytes: Uint8Array) =>
+/**
+ * forLayout — для экспорта с вёрсткой: имена шрифтов (в просмотре — лишняя память) и отрисовка в этом потоке
+ * (в отдельном потоке отрисовки pdf.js 6.5 теряет фильтр команд — слои выходили целой страницей).
+ */
+const openPdfJs = (bytes: Uint8Array, forLayout = false) =>
   getDocument({
+    fontExtraProperties: forLayout,
+    disableWorkerRendering: forLayout,
     data: bytes.slice(), // pdf.js забирает буфер в worker — отдаём копию, оригинал нужен для отмены
     cMapUrl: ASSETS + "cmaps/",
     standardFontDataUrl: ASSETS + "standard_fonts/",
@@ -157,7 +201,7 @@ async function load(bytes: Uint8Array, name: string, opts: { page?: number; keep
   loadedBytes = bytes;
   document.querySelector(".body")!.classList.remove("no-doc"); // до setDocument: «по ширине» считается от готовой раскладки
   fileName = name;
-  if (!opts.keepHistory) history.length = 0;
+  if (!opts.keepHistory) history.clear();
   // Подписка — до setDocument: «страницы готовы» может прийти, пока ждём закрытия прежнего документа;
   // иначе обработчик пропускал свой документ и срабатывал на следующем с чужими настройками.
   eventBus.on("pagesinit", function once() {
@@ -187,6 +231,7 @@ async function load(bytes: Uint8Array, name: string, opts: { page?: number; keep
   updateInfo();
   redactor.boxes = []; // прямоугольники привязаны к страницам прежнего документа
   linesCache.clear();
+  ftStyles.clear(); // надписи прежнего документа уже записаны в файл со своим шрифтом
   closeCompare(); // и подсветка сравнения тоже
   if (!opts.keepHistory) {
     $("notesCount").textContent = "";
@@ -200,6 +245,7 @@ async function load(bytes: Uint8Array, name: string, opts: { page?: number; keep
     const sample = Math.min(3, next.numPages);
     pagesWithoutText(next, sample).then((empty) => { if (doc === next && empty.length === sample) $("scanBanner").hidden = false; }).catch(() => {});
   }
+  checkSigsLater(next);
   return true;
 }
 
@@ -234,7 +280,7 @@ function askPassword(wrong: boolean) {
 // ---------- Вкладки ----------
 // Активная вкладка живёт в общих переменных (doc, fileName, history…); неактивные хранят байты документа
 // (вместе с несохранёнными пометками), историю отмены, страницу и масштаб.
-type Tab = { key: number; name: string; fileId?: number; dirty: boolean; history: HistoryItem[]; bytes: Uint8Array; page: number; scale: string | number; draft: string };
+type Tab = { key: number; name: string; fileId?: number; dirty: boolean; history: UndoHistory; bytes: Uint8Array; page: number; scale: string | number; draft: string };
 const tabs: Tab[] = [];
 let active: Tab | null = null;
 let tabSeq = 0;
@@ -303,7 +349,7 @@ async function openInTab(bytes: Uint8Array, name: string, id?: number, isDirty =
   await swap(1, async () => {
     await stashActive();
     const prev = { history, fileName, fileId };
-    history = [];
+    history = new UndoHistory();
     if (!(await load(bytes, name))) {
       ({ history, fileName, fileId } = prev); // не открылся — остаёмся на прежней вкладке
       return;
@@ -320,14 +366,16 @@ async function openInTab(bytes: Uint8Array, name: string, id?: number, isDirty =
 }
 let newTabKey = -1;
 
-async function closeTab(tab: Tab) {
-  if (tab === active) await flushAuto();
+/** moved — документ переехал в другое окно: ничего не спрашиваем и не сохраняем здесь. */
+async function closeTab(tab: Tab, moved = false) {
+  if (tab === active && !moved) await flushAuto();
   if (bgOcr?.tab === tab) bgOcr.ctrl.abort(); // распознавать закрытое незачем
   const isDirty = tab === active ? dirty : tab.dirty;
-  if (isDirty && !confirm(`В «${tab === active ? fileName : tab.name}» есть несохранённые изменения. Закрыть без сохранения?`)) return;
+  if (isDirty && !moved && !confirm(`В «${tab === active ? fileName : tab.name}» есть несохранённые изменения. Закрыть без сохранения?`)) return;
   dropDraft(tab.draft);
   const i = tabs.indexOf(tab);
   tabs.splice(i, 1);
+  (tab === active ? history : tab.history).clear(); // её шаги отмены больше не нужны
   if (tab !== active) return renderTabs();
   active = null; // закрываемую не сохраняем
   const next = tabs[Math.min(i, tabs.length - 1)];
@@ -343,7 +391,7 @@ async function closeDocument() {
   linkService.setDocument(null, null);
   await old?.loadingTask.destroy();
   await thumbs.set(null);
-  history = [];
+  history.clear();
   fileName = "";
   fileId = undefined;
   dirty = false;
@@ -363,8 +411,10 @@ async function closeDocument() {
   renderRecent();
 }
 
+let shownTab = -1; // вкладка, к которой полосу уже прокрутили
 function renderTabs() {
   $("tabbar").hidden = !tabs.length;
+  const scroll = $("tabList").scrollLeft;
   $("tabList").innerHTML = tabs.map((t) => {
     const on = t === active;
     const name = on ? fileName : t.name;
@@ -375,8 +425,46 @@ function renderTabs() {
     </div>`;
   }).join("");
   newTabKey = -1; // появляется с эффектом один раз
-  $("tabList").querySelector(".tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  fitTabs();
+  // полосу двигаем, только когда сменился документ: иначе она прыгала бы к нему при каждой правке
+  $("tabList").scrollLeft = scroll;
+  if (active && active.key !== shownTab) $("tabList").querySelector(".tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  shownTab = active?.key ?? -1;
 }
+/** Вкладки не помещаются — стрелки «предыдущий / следующий документ» и список всех открытых. */
+function fitTabs() {
+  const list = $("tabList");
+  const extra = [$("tabPrev"), $("tabNext"), $("tabAllWrap")];
+  for (const el of extra) el.hidden = true; // место меряем без них
+  const over = list.scrollWidth > list.clientWidth + 1;
+  for (const el of extra) el.hidden = !over;
+  $("tabAll").textContent = `Все: ${tabs.length}`;
+  if (!over) $("tabAllMenu").hidden = true;
+}
+new ResizeObserver(fitTabs).observe($("tabbar"));
+$("tabPrev").addEventListener("click", () => cycleTab(-1));
+$("tabNext").addEventListener("click", () => cycleTab(1));
+$("tabAll").addEventListener("click", (e) => {
+  e.stopPropagation();
+  $("tabAllMenu").innerHTML = tabs.map((t) => {
+    const on = t === active;
+    return `<button data-key="${t.key}" class="${on ? "on" : ""}" title="${esc(on ? fileName : t.name)}">${(on ? dirty : t.dirty) ? `<i class="dot"></i>` : ""}<span class="nm">${esc(on ? fileName : t.name)}</span></button>`;
+  }).join("");
+  toggleMenu($("tabAllMenu"));
+  $("tabAllMenu").querySelector(".on")?.scrollIntoView({ block: "nearest" });
+});
+$("tabAllMenu").addEventListener("click", (e) => {
+  const key = (e.target as HTMLElement).closest<HTMLElement>("button")?.dataset.key;
+  const t = tabs.find((x) => x.key === +(key ?? -1));
+  $("tabAllMenu").hidden = true;
+  if (t && t !== active) activate(t);
+});
+addEventListener("click", (e) => { if (!(e.target as HTMLElement).closest("#tabAllWrap")) $("tabAllMenu").hidden = true; });
+$("tabList").addEventListener("wheel", (e) => {
+  if (e.ctrlKey || !e.deltaY || $("tabList").scrollWidth <= $("tabList").clientWidth) return;
+  e.preventDefault();
+  $("tabList").scrollLeft += e.deltaY;
+}, { passive: false });
 const tabByEl = (e: Event) => tabs.find((t) => t.key === +((e.target as HTMLElement).closest<HTMLElement>(".tab")?.dataset.key ?? -1));
 $("tabList").addEventListener("click", (e) => {
   const t = tabByEl(e);
@@ -480,7 +568,13 @@ if (desktop) getCurrentWindow().onCloseRequested(async (e) => {
 });
 // в веб-версии черновики остаются: при следующем заходе предложим восстановить
 else addEventListener("beforeunload", (e) => { if (anyDirty()) e.preventDefault(); });
-initialFiles().then(openOpened).catch(console.error).finally(offerDrafts);
+// новое окно программы («Открыть в отдельном окне»): забирает документ вкладки; иначе — файлы запуска
+const handoff = new URLSearchParams(location.search).get("handoff");
+if (desktop && handoff) {
+  takeHandoff(+handoff)
+    .then((h) => openInTab(h.bytes, h.name, h.id ?? undefined, h.dirty))
+    .catch((e) => toast(`Не удалось открыть документ: ${e}`, true));
+} else initialFiles().then(openOpened).catch(console.error).finally(offerDrafts);
 if (desktop) {
   sealStoredSignature();
   // имя в штампах и комментариях по умолчанию — из учётной записи Windows (ФИО из домена); своё — в настройках
@@ -496,9 +590,11 @@ async function openOpened(list: { file: File; id?: number }[]) {
 
 if (desktop) {
   // второй запуск (двойной щелчок по PDF при открытом окне) — файлы приходят сюда, окно уже на переднем плане
-  listen<{ id: number; name: string }[]>("lumen://open", async (e) => openOpened(await readRefs(e.payload))).catch(console.error);
+  // окон программы может быть несколько: события — только этому окну
+  const win = getCurrentWebviewWindow();
+  win.listen<{ id: number; name: string }[]>("lumen://open", async (e) => openOpened(await readRefs(e.payload))).catch(console.error);
   // перетаскивание в окно принимает Tauri: у файла есть путь, «Сохранить» и автосохранение пишут поверх него
-  listen<{ files: { id: number; name: string }[]; x: number; y: number }>("lumen://dropped", async (e) => {
+  win.listen<{ files: { id: number; name: string }[]; x: number; y: number }>("lumen://dropped", async (e) => {
     const list = await readRefs(e.payload.files);
     if (!list.length) return toast("Это не PDF и не картинка", true);
     if (doc && document.elementFromPoint(e.payload.x, e.payload.y)?.closest(".side")) return addPages(list.map((o) => o.file));
@@ -535,7 +631,15 @@ addEventListener("click", (e) => {
 
 // ---------- Сохранение ----------
 async function currentBytes() {
-  return doc!.saveDocument(); // с пометками, подписями и заполненными полями
+  const bytes = await doc!.saveDocument(); // с пометками, подписями и заполненными полями
+  const ft = freeTextItems();
+  if (!ft.any) return bytes;
+  try {
+    return (await (await import("./freetext")).restyleFreeTexts(bytes, ft.items, systemFont)) ?? bytes;
+  } catch (e) {
+    console.warn("шрифт надписей не применён", e);
+    return bytes;
+  }
 }
 
 async function save(as = false) {
@@ -795,9 +899,93 @@ const range = (id: string, type: number) => {
 range("ftSize", P.FREETEXT_SIZE);
 range("inkSize", P.INK_THICKNESS);
 
+// ---------- Шрифт надписей ----------
+// pdf.js шрифт надписи не выбирает: на экране меняем шрифт самой надписи, а при записи файла (currentBytes)
+// freetext.ts перестраивает её вид этим шрифтом. ftStyles — какой шрифт у какой надписи (по id редактора pdf.js).
+const ftStyles = new Map<string, TextStyle>();
+let ftStyle: TextStyle = { family: "Arial", bold: false, italic: false };
+try { ftStyle = { ...ftStyle, ...JSON.parse(localStorage.getItem("as-pdf.ftFont") || "{}") }; } catch { /* по умолчанию */ }
+const fontOptions = FAMILIES.map((f) => `<option value="${f.name}" style="font-family:${f.css.replace(/"/g, "'")}">${f.name}</option>`).join("");
+$("ftFont").innerHTML = fontOptions;
+$("etFont").insertAdjacentHTML("beforeend", fontOptions);
+function paintFt(div: HTMLElement | null | undefined, st: TextStyle) {
+  if (!div) return;
+  div.style.fontFamily = cssFamily(st.family);
+  div.style.fontWeight = st.bold ? "700" : "400";
+  div.style.fontStyle = st.italic ? "italic" : "normal";
+}
+function renderFt() {
+  $<HTMLSelectElement>("ftFont").value = ftStyle.family;
+  $("ftBold").classList.toggle("on", ftStyle.bold);
+  $("ftItalic").classList.toggle("on", ftStyle.italic);
+}
+renderFt();
+/** Рамка надписи — по тексту новым шрифтом (как pdf.js после правки), иначе в файле текст ужмётся под старую. */
+function refit(ed: Editor) {
+  const d = ed.div;
+  if (!d) return;
+  const [w, h] = [d.style.width, d.style.height];
+  d.style.width = d.style.height = "";
+  const r = d.getBoundingClientRect();
+  d.style.width = w;
+  d.style.height = h;
+  const [pw, ph] = ed.parentDimensions;
+  const same = ed.rotation % 180 === ed.parentRotation % 180;
+  ed.width = (same ? r.width : r.height) / pw;
+  ed.height = (same ? r.height : r.width) / ph;
+  ed.setDims();
+  ed.fixAndSetPosition();
+}
+function setFt(patch: Partial<TextStyle>) {
+  ftStyle = { ...ftStyle, ...patch };
+  try { localStorage.setItem("as-pdf.ftFont", JSON.stringify(ftStyle)); } catch { /* не запомним */ }
+  renderFt();
+  const ed = uiManager?.firstSelectedEditor;
+  if (ed?.div?.classList.contains("freeTextEditor")) {
+    ftStyles.set(ed.id, { ...ftStyle });
+    paintFt(ed.editorDiv, ftStyle);
+    try { refit(ed); } catch (e) { console.warn("не удалось пересчитать рамку надписи", e); }
+    markChanged();
+  }
+}
+$("ftFont").addEventListener("change", () => setFt({ family: $<HTMLSelectElement>("ftFont").value }));
+$("ftBold").addEventListener("click", () => setFt({ bold: !ftStyle.bold }));
+$("ftItalic").addEventListener("click", () => setFt({ italic: !ftStyle.italic }));
+// новая надпись получает выбранный шрифт; уже записанные в файл (annotationElementId) хранят свой в самом файле
+new MutationObserver((list) => {
+  for (const m of list) for (const n of m.addedNodes) {
+    if (!(n instanceof HTMLElement) || !n.classList.contains("freeTextEditor")) continue;
+    const ed = uiManager?.getEditor(n.id);
+    if (!ed) continue;
+    if (!ftStyles.has(n.id)) {
+      if (ed.annotationElementId) continue;
+      ftStyles.set(n.id, { ...ftStyle });
+    }
+    paintFt(n.querySelector<HTMLElement>(".internal"), ftStyles.get(n.id)!);
+  }
+}).observe(container, { childList: true, subtree: true });
+
+/** Надписи для freetext.ts: те, что с выбранным шрифтом, и есть ли вообще надписи-редакторы (их pdf.js пишет заново). */
+function freeTextItems() {
+  const items: { page: number; text: string; rect: number[]; style: TextStyle }[] = [];
+  let any = false;
+  for (let p = 0; p < (doc?.numPages ?? 0); p++) for (const ed of uiManager?.getEditors(p) ?? []) {
+    if (!ed.div?.classList.contains("freeTextEditor") || ed.deleted) continue;
+    any = true;
+    const st = ftStyles.get(ed.id);
+    const ser = st && ed.serialize(true);
+    if (st && ser?.value) items.push({ page: ser.pageIndex, text: ser.value, rect: ser.rect, style: st });
+  }
+  return { items, any };
+}
+
 // Менеджер пометок pdf.js — чтобы задать размер только что вставленной картинке.
-type Editor = { id: string; x: number; y: number; width: number | null; height: number | null; pageDimensions: [number, number]; setDims(): void; fixAndSetPosition(): void };
-let uiManager: { firstSelectedEditor: Editor | null } | null = null;
+type Editor = {
+  id: string; x: number; y: number; width: number | null; height: number | null; pageDimensions: [number, number]; parentDimensions: [number, number];
+  rotation: number; parentRotation: number; div?: HTMLElement; editorDiv?: HTMLElement; annotationElementId?: string | null; deleted?: boolean;
+  setDims(): void; fixAndSetPosition(): void; serialize(isForCopying?: boolean): { pageIndex: number; rect: number[]; value?: string } | null;
+};
+let uiManager: { firstSelectedEditor: Editor | null; getEditor(id: string): Editor | undefined; getEditors(page: number): Iterable<Editor> } | null = null;
 eventBus.on("annotationeditoruimanager", ({ uiManager: m }: { uiManager: typeof uiManager }) => { uiManager = m; });
 
 /**
@@ -852,7 +1040,7 @@ eventBus.on("annotationeditormodechanged", ({ mode }: { mode: number }) => {
 function updateUndo() {
   ($("undo") as HTMLButtonElement).disabled = !editorUndo && !history.length;
   ($("redo") as HTMLButtonElement).disabled = !editorRedo;
-  $("undo").title = !editorUndo && history.length ? `Отменить: ${history.at(-1)!.label.toLowerCase()} (Ctrl+Z)` : "Отменить (Ctrl+Z)";
+  $("undo").title = !editorUndo && history.length ? `Отменить: ${history.lastLabel!.toLowerCase()} (Ctrl+Z)` : "Отменить (Ctrl+Z)";
 }
 async function undo() {
   if (editorUndo) return eventBus.dispatch("editingaction", { source: null, name: "undo" });
@@ -887,9 +1075,10 @@ async function pageOp(label: string, op: (b: Uint8Array) => Promise<Uint8Array>,
   try {
     const before = await currentBytes();
     const after = await op(before);
-    history.push({ bytes: before, page: viewer.currentPageNumber, label });
-    // каждая запись — целая копия документа: держим не больше бюджета (на слабых компьютерах меньше), но хотя бы одну
-    while (history.length > 15 || (history.length > 1 && history.reduce((s, h) => s + h.bytes.length, 0) > historyBudget)) history.shift();
+    history.push(before, viewer.currentPageNumber, label);
+    // общие с другими шагами куски хранятся один раз — шаг стоит столько, сколько в нём изменилось;
+    // держим не больше 30 шагов и бюджета памяти (на слабых компьютерах меньше), но хотя бы один шаг
+    history.trim(30, historyBudget);
     lastScale = viewer.currentScaleValue || viewer.currentScale;
     await load(after, fileName, { page: Math.max(1, page), keepHistory: true });
     markChanged();
@@ -987,6 +1176,31 @@ async function lineAt(e: MouseEvent) {
 }
 let hoverEl: HTMLElement | null = null;
 let editing: { line: Line; box: HTMLElement } | null = null;
+// оформление строки в панели «Изменить текст»: etFrom — как было у строки, et — как выбрано
+type EtStyle = { family: string; size: number; bold: boolean; italic: boolean };
+let etFrom: EtStyle = { family: "", size: 12, bold: false, italic: false };
+let et: EtStyle = { ...etFrom };
+function renderEt() {
+  $<HTMLSelectElement>("etFont").value = et.family;
+  $<HTMLInputElement>("etSize").value = String(et.size);
+  $("etBold").classList.toggle("on", et.bold);
+  $("etItalic").classList.toggle("on", et.italic);
+  const input = editing?.box.querySelector("input");
+  if (!input || !editing) return;
+  const k = parseFloat(input.dataset.k!);
+  const family = et.family ? cssFamily(et.family) : editing.line.serif ? '"Times New Roman", Times, serif' : "Arial, sans-serif";
+  input.style.font = `${et.italic ? "italic " : ""}${et.bold ? 700 : 400} ${et.size * k}px ${family}`;
+}
+function setEt(patch: Partial<EtStyle>) {
+  et = { ...et, ...patch };
+  renderEt();
+  editing?.box.querySelector("input")?.focus();
+}
+$("etFont").addEventListener("change", () => setEt({ family: $<HTMLSelectElement>("etFont").value }));
+$("etSize").addEventListener("input", () => { const v = parseFloat($<HTMLInputElement>("etSize").value); if (v >= 4 && v <= 144) { et.size = v; renderEt(); } });
+$("etSize").addEventListener("keydown", (ev) => { ev.stopPropagation(); if (ev.key === "Enter") commitTextEdit(); });
+$("etBold").addEventListener("click", () => setEt({ bold: !et.bold }));
+$("etItalic").addEventListener("click", () => setEt({ italic: !et.italic }));
 container.addEventListener("mousemove", async (e) => {
   if (tool !== "edittext" || editing) return;
   const hit = await lineAt(e);
@@ -1007,7 +1221,7 @@ function openTextEdit(line: Line, pageDiv: HTMLElement) {
   const box = Object.assign(document.createElement("div"), { className: "textEditBox" });
   const k = placeOnPage(box, line.page, line.rect, 1);
   const input = Object.assign(document.createElement("input"), { value: line.text, spellcheck: true });
-  input.style.font = `${line.bold ? 700 : 400} ${line.size * k}px ${line.serif ? '"Times New Roman", Times, serif' : "Arial, sans-serif"}`;
+  input.dataset.k = String(k);
   box.style.minWidth = box.style.width;
   box.style.width = "auto";
   input.style.width = `max(100%, ${input.value.length + 2}ch)`;
@@ -1020,6 +1234,9 @@ function openTextEdit(line: Line, pageDiv: HTMLElement) {
   box.append(input, Object.assign(document.createElement("small"), { textContent: "Enter — сохранить · Esc — отмена" }));
   pageDiv.append(box);
   editing = { line, box };
+  etFrom = { family: "", size: Math.round(line.size * 2) / 2, bold: line.bold, italic: false };
+  et = { ...etFrom };
+  renderEt();
   input.focus();
   input.select();
 }
@@ -1034,8 +1251,14 @@ async function commitTextEdit() {
   const { line, box } = editing;
   const value = box.querySelector("input")!.value;
   closeTextEdit();
-  if (value.replace(/\s+/g, " ").trim() === line.text) return; // ничего не поменяли
-  await pageOp(value.trim() ? "Текст изменён" : "Строка удалена", async (b) => (await import("./textedit")).replaceText(b, line.page - 1, line.rect, value, systemFont), line.page);
+  // оформление передаём, только если его поменяли: иначе — как у исходной строки
+  const style: import("./textedit").EditStyle = {};
+  if (et.family) style.family = et.family;
+  if (et.bold !== etFrom.bold) style.bold = et.bold;
+  if (et.italic !== etFrom.italic) style.italic = et.italic;
+  if (et.size !== etFrom.size) style.size = et.size;
+  if (value.replace(/\s+/g, " ").trim() === line.text && !Object.keys(style).length) return; // ничего не поменяли
+  await pageOp(value.trim() ? "Текст изменён" : "Строка удалена", async (b) => (await import("./textedit")).replaceText(b, line.page - 1, line.rect, value, systemFont, style), line.page);
   setTool("edittext"); // правят обычно несколько строк подряд
 }
 
@@ -1321,7 +1544,8 @@ async function runOcr() {
     } else {
       // вкладка в фоне: пишем в её сохранённые байты, отмена и «несохранено» — как у обычной операции
       const after = await writeOcr(tab.bytes, result, replace);
-      tab.history.push({ bytes: tab.bytes, page: tab.page, label });
+      tab.history.push(tab.bytes, tab.page, label);
+      tab.history.trim(30, historyBudget);
       tab.bytes = after;
       tab.dirty = true;
       renderTabs();
@@ -1448,8 +1672,13 @@ $("exportBtn").addEventListener("click", (e) => { e.stopPropagation(); toggleMen
 addEventListener("click", (e) => { if (!(e.target as HTMLElement).closest(".menu-wrap")) menu.hidden = true; });
 menu.addEventListener("click", async (e) => {
   const kind = (e.target as HTMLElement).dataset.export;
+  if (kind === "office") { menu.hidden = true; return openOffice(); }
+  if (kind === "folder") { menu.hidden = true; return openSearch(); }
   if (!kind || !doc) return;
   menu.hidden = true;
+  if (kind === "signatures") return showSignatures(true);
+  if (kind === "fill") return openFill();
+  if (kind === "window") return moveToWindow();
   if (kind === "saveas") return save(true);
   if (kind === "compress") return openCompress();
   if (kind === "versions") return openVersions();
@@ -1542,7 +1771,7 @@ const FORMATS: Format[] = [
   { id: "tiff", name: "TIFF", ext: "tiff", note: "один файл, все страницы", group: "image" },
 ];
 const GROUPS: Record<Group, { title: string; hint: string }> = {
-  text: { title: "Документы", hint: "Переносится текст: заголовки и абзацы. Картинки и вёрстка — нет; для точной копии страниц выберите картинки." },
+  text: { title: "Документы", hint: "Word и веб-страница — как в PDF: текст с теми же шрифтами, размером и цветом на своих местах, каждая картинка отдельно, линии таблиц и рамки. Остальные форматы — только текст: заголовки и абзацы." },
   table: { title: "Таблицы", hint: "Каждая строка страницы — строка таблицы, колонки — по промежуткам в тексте. Суммы и количества становятся числами." },
   image: { title: "Картинки", hint: "Страницы как есть, с пометками и подписями. Несколько страниц в PNG, JPG и WebP — архивом zip." },
 };
@@ -1606,10 +1835,35 @@ exportDlg.addEventListener("close", async () => {
       out = f.id === "tiff"
         ? { blob: await fmt.toTiff(doc, list, exp.dpi, step), name: `${base}.tiff` }
         : await fmt.toImages(doc, list, baseName(fileName), f.id as fmt.ImageKind, exp.dpi, step);
+    } else if (f.id === "docx" || f.id === "html") {
+      // с вёрсткой: свой экземпляр pdf.js по текущим байтам (с пометками) — ему нужны имена шрифтов
+      const own = await openPdfJs(await currentBytes(), true).promise;
+      try {
+        const { readLayout, layoutHasContent } = await import("./layout");
+        const { toDocxLayout, toHtmlLayout } = await import("./rich");
+        const lay = await readLayout(own, list, progress("Переношу текст и картинки"));
+        if (!layoutHasContent(lay)) return toast("На этих страницах нечего переносить", true);
+        out = { blob: f.id === "docx" ? toDocxLayout(lay) : toHtmlLayout(lay, baseName(fileName)), name: `${base}.${f.ext}` };
+      } finally {
+        await own.loadingTask.destroy();
+      }
+    } else if (f.id === "xlsx" || f.id === "csv") {
+      // таблицы — по линиям сетки (и на сканах), ячейка в ячейку; картинки не нужны
+      const own = await openPdfJs(await currentBytes(), true).promise;
+      try {
+        const { readLayout } = await import("./layout");
+        const { sheetRows } = await import("./rich");
+        const lay = await readLayout(own, list, progress("Ищу таблицы"), false);
+        const sheets: fmt.PageText[] = lay.map((p) => ({ blocks: [], ...sheetRows(p) }));
+        if (!sheets.some((p) => p.rows.length)) return toast("На этих страницах нет текста — это скан. Сначала распознайте текст (кнопка OCR)", true);
+        out = { blob: f.id === "xlsx" ? fmt.toXlsx(sheets) : fmt.toCsv(sheets), name: `${base}.${f.ext}` };
+      } finally {
+        await own.loadingTask.destroy();
+      }
     } else {
       const text = await fmt.readPages(doc, list, progress("Извлекаю текст"));
       if (!fmt.hasText(text)) return toast("На этих страницах нет текста — это скан. Сначала распознайте текст (кнопка OCR)", true);
-      const blob = { docx: fmt.toDocx, odt: fmt.toOdt, rtf: fmt.toRtf, md: fmt.toMarkdown, txt: fmt.toTxt, xlsx: fmt.toXlsx, csv: fmt.toCsv, html: (p: fmt.PageText[]) => fmt.toHtml(p, baseName(fileName)) }[f.id]!(text);
+      const blob = { odt: fmt.toOdt, rtf: fmt.toRtf, md: fmt.toMarkdown, txt: fmt.toTxt}[f.id]!(text);
       out = { blob, name: `${base}.${f.ext}` };
     }
     busy(null);
@@ -2131,7 +2385,7 @@ async function runUpdate() {
   busy(`Скачиваю обновление ${upd.version}…`);
   bar.hidden = false;
   fill.style.width = "0%";
-  const off = await listen<{ done: number; total: number }>("lumen://update-progress", (e) => {
+  const off = await getCurrentWebviewWindow().listen<{ done: number; total: number }>("lumen://update-progress", (e) => {
     fill.style.width = `${Math.round((e.payload.done / e.payload.total) * 100)}%`;
     if (e.payload.done === e.payload.total) busy("Устанавливаю — программа откроется снова через несколько секунд…");
   });
@@ -2160,12 +2414,250 @@ $("updCheck").addEventListener("click", async () => {
 });
 $("setUpdateItem").hidden = !desktop;
 if (desktop) {
-  updateKind().then((k) => {
+  Promise.all([updateKind(), policyReady]).then(([k]) => {
     updKind = k;
-    if (k === "none") return;
+    if (k === "none" || policy.updates === false) return;
     setTimeout(() => checkUpdates(), 60_000);
     setInterval(() => checkUpdates(), 24 * 3600_000);
   }).catch(console.error);
+}
+
+// ---------- Электронные подписи (sigcheck.ts) ----------
+type SigCheck = import("./sigcheck").SigCheck;
+let sigResults: SigCheck[] | null = null;
+/** В файле есть подпись — проверяем в фоне и показываем плашку. Проверяем байты файла как он открыт. */
+async function checkSigsLater(d: PDFDocumentProxy) {
+  sigResults = null;
+  $("sigBanner").hidden = true;
+  const bytes = loadedBytes;
+  const sc = await import("./sigcheck");
+  if (!sc.mayHaveSignature(bytes)) return;
+  const res = await sc.checkSignatures(bytes).catch(() => [] as SigCheck[]);
+  if (doc !== d || !res.length) return;
+  sigResults = res;
+  const bad = res.some((r) => r.integrity === "bad" || r.signature === "bad" || r.error);
+  const who = [...new Set(res.map((r) => r.signer).filter(Boolean))].join(", ");
+  $("sigBannerText").innerHTML = bad ? "<b>Подпись не сходится:</b> документ изменён после подписи или подпись повреждена"
+    : res.every((r) => r.gost) ? `<b>Документ подписан по ГОСТ</b>${who ? ` · ${esc(who)}` : ""}`
+    : `<b>Документ подписан</b>${who ? ` · ${esc(who)}` : ""}`;
+  $("sigBanner").classList.toggle("bad", bad);
+  $("sigBanner").hidden = false;
+}
+const dt = (d: Date | null) => (d ? d.toLocaleString("ru-RU", { dateStyle: "long", timeStyle: "short" }) : "время не указано");
+async function showSignatures(fromMenu = false) {
+  if (!doc) return;
+  if (!sigResults && fromMenu) {
+    busy("Проверяю подписи…");
+    try { sigResults = await (await import("./sigcheck")).checkSignatures(loadedBytes); } catch { sigResults = []; } finally { busy(null); }
+  }
+  if (!sigResults?.length) return toast("В документе нет электронных подписей");
+  $("sigList").innerHTML = sigResults.map((r) => {
+    const v: [string, string][] = [];
+    if (r.error) v.push(["bad", `Подпись повреждена: ${r.error}`]);
+    else if (r.gost) v.push(["warn", "Подпись по ГОСТ: проверить её может только программа электронной подписи (КриптоПро). Подписант и время — из самой подписи."]);
+    else if (r.integrity === "bad") v.push(["bad", "Документ изменён после подписи — подписанное содержимое не совпадает"]);
+    else if (r.signature === "bad") v.push(["bad", "Подпись не сходится с сертификатом подписанта"]);
+    else if (r.integrity === "ok" && r.signature === "ok") v.push(["ok", "Документ не изменён после подписи, подпись верна"]);
+    else v.push(["warn", `Проверить не удалось (${r.algorithm || "неизвестный алгоритм"})`]);
+    if (!r.error && !r.wholeFile) v.push(["warn", "После подписи в файл вносились изменения: пометки, поля или ещё подписи. Подписанная часть — до них."]);
+    if (r.certValid === false) v.push(["warn", "Сертификат не действовал в момент подписи"]);
+    if (r.selfSigned) v.push(["warn", "Сертификат самоподписанный: подписант выпустил его сам, удостоверяющий центр его не заверял"]);
+    const who = [r.org, r.email].filter(Boolean).join(" · ");
+    const extra = [r.reason && `Причина: ${r.reason}`, r.location && `Место: ${r.location}`, r.issuer && `Сертификат выдал: ${r.issuer}`, r.timestamp && "Есть метка времени"].filter(Boolean).join(" · ");
+    return `<div class="sig-card"><b>${esc(r.signer || "Подписант не указан")}</b>${who ? `<span class="muted">${esc(who)}</span>` : ""}<span>Подписано: ${esc(dt(r.signedAt))}${r.algorithm ? ` · ${esc(r.algorithm)}` : ""}</span>${extra ? `<span class="muted">${esc(extra)}</span>` : ""}${v.map(([k, t]) => `<div class="verdict ${k}">${esc(t)}</div>`).join("")}</div>`;
+  }).join("");
+  $<HTMLDialogElement>("sigDlg").showModal();
+}
+$("sigOpen").addEventListener("click", () => showSignatures());
+$("sigClose").addEventListener("click", () => { $("sigBanner").hidden = true; });
+
+// ---------- Бланки из Excel (fill.ts) ----------
+const fillDlg = $<HTMLDialogElement>("fillDlg");
+let fillTemplate: Uint8Array = new Uint8Array();
+let fillFields: import("./fill").FieldInfo[] = [];
+let fillTable: import("./fill").Table | null = null;
+let fillMapping = new Map<string, number>();
+let fillOut = "files";
+async function openFill() {
+  fillTemplate = await currentBytes();
+  const { formFields } = await import("./fill");
+  fillFields = (await formFields(fillTemplate).catch(() => [])).filter((f) => f.kind !== "other");
+  if (!fillFields.length) return toast("В этом PDF нет полей для заполнения — откройте бланк с полями формы", true);
+  fillTable = null;
+  renderFill();
+  fillDlg.returnValue = "";
+  fillDlg.showModal();
+}
+function renderFill() {
+  const t = fillTable;
+  $("fillFile").textContent = t ? `Строк: ${t.rows.length} · столбцов: ${t.headers.length}` : `Полей в бланке: ${fillFields.length}. Таблица не выбрана`;
+  $("fillMap").innerHTML = t ? fillFields.map((f) => {
+    const i = fillMapping.get(f.name);
+    return `<li class="${i === undefined ? "miss" : ""}"><span>${esc(f.name)}</span><span>${i === undefined ? "нет такого столбца" : `← «${esc(t.headers[i])}»`}</span></li>`;
+  }).join("") : "";
+  $("fillNameRow").hidden = !t;
+  if (t) $("fillName").innerHTML = t.headers.map((h, i) => `<option value="${i}" ${i === [...fillMapping.values()][0] ? "selected" : ""}>${esc(h || `Столбец ${i + 1}`)}</option>`).join("");
+  for (const b of $$("button", $("fillOut"))) b.classList.toggle("on", b.dataset.v === fillOut);
+  ($("fillGo") as HTMLButtonElement).disabled = !t || !t.rows.length || !fillMapping.size;
+}
+$("fillPick").addEventListener("click", () => $<HTMLInputElement>("fillInput").click());
+$("fillInput").addEventListener("change", async (e) => {
+  const file = (e.target as HTMLInputElement).files?.[0];
+  (e.target as HTMLInputElement).value = "";
+  if (!file) return;
+  try {
+    const { readTable, match } = await import("./fill");
+    fillTable = await readTable(file);
+    fillMapping = match(fillFields, fillTable.headers);
+    if (!fillMapping.size) toast("Ни один заголовок таблицы не совпал с названием поля бланка", true);
+  } catch (err) {
+    console.error(err);
+    fillTable = null;
+    toast("Не получилось прочитать таблицу — нужен файл .xlsx или .csv", true);
+  }
+  renderFill();
+});
+$("fillOut").addEventListener("click", (e) => { const v = (e.target as HTMLElement).closest<HTMLElement>("[data-v]")?.dataset.v; if (v) { fillOut = v; renderFill(); } });
+fillDlg.addEventListener("close", async () => {
+  if (fillDlg.returnValue !== "ok" || !fillTable) return;
+  const t = fillTable, flatten = $<HTMLInputElement>("fillFlatten").checked, nameCol = +$<HTMLSelectElement>("fillName").value;
+  const f = await import("./fill");
+  const base = baseName(fileName);
+  try {
+    const parts: { name: string; bytes: Uint8Array; near?: number }[] = [];
+    for (const [i, row] of t.rows.entries()) {
+      busy(`Заполняю бланки: ${i + 1} из ${t.rows.length}`);
+      parts.push({ name: f.fileName(base, row, nameCol, i + 1), bytes: await f.fillOne(fillTemplate, fillMapping, row, systemFont, flatten), near: fileId });
+    }
+    if (fillOut === "one") {
+      busy("Собираю один файл…");
+      const all = await f.joinAll(parts.map((x) => x.bytes));
+      busy(null);
+      return void (await openInTab(all, `${base} — заполнено.pdf`, undefined, true));
+    }
+    busy(null);
+    const where = await saveOutputs(parts, `${base} — заполнено.zip`);
+    if (where) toast(`Готово: ${parts.length} ${word(parts.length, "файл", "файла", "файлов")} ${where}`);
+  } catch (err) {
+    console.error(err);
+    toast("Не получилось заполнить бланки", true);
+  } finally {
+    busy(null);
+  }
+});
+
+// ---------- Поиск по PDF в папке ----------
+const searchDlg = $<HTMLDialogElement>("searchDlg");
+type SearchSrc = { name: string; folder: string; read: () => Promise<Uint8Array>; id?: number; file?: File };
+let searchSrc: SearchSrc[] = [];
+let searchRun: AbortController | null = null;
+function openSearch() {
+  searchDlg.showModal();
+  $("searchQuery").focus();
+}
+$("searchPick").addEventListener("click", async () => {
+  if (!desktop) return $<HTMLInputElement>("searchInput").click();
+  const list = await folderPdfs().catch((e) => { toast(String(e), true); return null; });
+  if (!list) return;
+  searchSrc = list.files.map((f) => ({ name: f.name, folder: f.folder, id: f.id, read: () => readFileRef(f) }));
+  $("searchWhere").textContent = `«${list.folder}»: ${searchSrc.length} PDF${list.more ? " (показаны первые)" : ""}`;
+});
+$("searchInput").addEventListener("change", (e) => {
+  const files = [...((e.target as HTMLInputElement).files ?? [])].filter((f) => /\.pdf$/i.test(f.name));
+  searchSrc = files.map((f) => ({ name: f.name, folder: f.webkitRelativePath.split("/").slice(1, -1).join("/"), file: f, read: async () => new Uint8Array(await f.arrayBuffer()) }));
+  $("searchWhere").textContent = `${searchSrc.length} PDF`;
+});
+const fold = (t: string) => t.toLowerCase().replace(/ё/g, "е").replace(/­/g, "");
+async function runSearch() {
+  const q = $<HTMLInputElement>("searchQuery").value.replace(/\s+/g, " ").trim();
+  if (q.length < 2) return toast("Введите хотя бы два знака", true);
+  if (!searchSrc.length) return toast("Сначала выберите папку", true);
+  searchRun?.abort();
+  const run = (searchRun = new AbortController());
+  const out = $("searchResults");
+  out.innerHTML = "";
+  const needle = fold(q);
+  let found = 0;
+  for (const [i, src] of searchSrc.entries()) {
+    if (run.signal.aborted) return;
+    $("searchState").textContent = `Просмотрено ${i} из ${searchSrc.length}, найдено в ${found}`;
+    let d: PDFDocumentProxy | null = null;
+    try {
+      d = await openPdfJs(await src.read()).promise;
+      const hits: { page: number; snip: string }[] = [];
+      let total = 0;
+      for (let n = 1; n <= d.numPages && !run.signal.aborted; n++) {
+        const p = await d.getPage(n);
+        const text = (await p.getTextContent()).items.map((it) => ("str" in it ? it.str : "")).join(" ").replace(/\s+/g, " ");
+        p.cleanup();
+        const hay = fold(text);
+        for (let at = hay.indexOf(needle); at >= 0; at = hay.indexOf(needle, at + needle.length)) {
+          total++;
+          if (hits.length < 3 && !hits.some((h) => h.page === n)) {
+            const a = Math.max(0, at - 50), b = Math.min(text.length, at + needle.length + 50);
+            hits.push({ page: n, snip: `${a ? "…" : ""}${esc(text.slice(a, at))}<mark>${esc(text.slice(at, at + needle.length))}</mark>${esc(text.slice(at + needle.length, b))}${b < text.length ? "…" : ""}` });
+          }
+        }
+      }
+      if (hits.length && !run.signal.aborted) {
+        found++;
+        const li = document.createElement("li");
+        li.innerHTML = `<span class="name"><b>${esc(src.name)}</b>${src.folder ? ` <span class="muted">${esc(src.folder)}</span>` : ""}</span><span class="muted">${total} ${word(total, "совпадение", "совпадения", "совпадений")} · стр. ${hits.map((h) => h.page).join(", ")}${total > hits.length ? "…" : ""}</span>${hits.map((h) => `<span class="snip">${h.snip}</span>`).join("")}`;
+        li.addEventListener("click", () => openFound(src, hits[0].page, q));
+        out.append(li);
+      }
+    } catch {
+      // зашифрованный или повреждённый файл — пропускаем
+    } finally {
+      await d?.loadingTask.destroy();
+    }
+  }
+  $("searchState").textContent = found ? `Найдено в ${found} ${word(found, "файле", "файлах", "файлах")} из ${searchSrc.length}` : `Ничего не найдено в ${searchSrc.length} ${word(searchSrc.length, "файле", "файлах", "файлах")}`;
+}
+async function openFound(src: SearchSrc, page: number, q: string) {
+  searchDlg.close();
+  await openInTab(await src.read(), src.name, src.id);
+  // страница и подсветка — когда документ показан
+  setTimeout(() => {
+    viewer.currentPageNumber = page;
+    findInput.value = q;
+    findbar.hidden = false;
+    find("");
+  }, 300);
+}
+$("searchGo").addEventListener("click", runSearch);
+$("searchQuery").addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Enter") { e.preventDefault(); runSearch(); } });
+searchDlg.addEventListener("close", () => { searchRun?.abort(); searchRun = null; });
+
+// ---------- Word или Excel → PDF (convert.rs) ----------
+async function openOffice() {
+  if (!desktop) return toast("Это есть только в программе для Windows и Mac", true);
+  busy("Перевожу в PDF… (Word или Excel работают без окна, до минуты)");
+  try {
+    const o = await convertOffice();
+    if (o) { await openOpened([o]); toast(`Сохранено рядом с исходным: ${o.file.name}`); }
+  } catch (e) {
+    toast(`Не получилось перевести в PDF: ${e}`, true);
+  } finally {
+    busy(null);
+  }
+}
+$("emptyOffice").addEventListener("click", openOffice);
+$("emptyFolder").addEventListener("click", openSearch);
+$("emptyOffice").hidden = $("officeItem").hidden = $("windowItem").hidden = !desktop;
+
+// ---------- Вкладка в отдельное окно ----------
+async function moveToWindow() {
+  if (!desktop || !active || !doc) return;
+  busy("Открываю окно…");
+  try {
+    await openWindow(await currentBytes(), fileName, fileId, dirty);
+    await closeTab(active, true);
+  } catch (e) {
+    toast(`Не получилось открыть окно: ${e}`, true);
+  } finally {
+    busy(null);
+  }
 }
 
 // ---------- Клавиши ----------
@@ -2238,11 +2730,12 @@ function renderSettings() {
   try { hasSign = !!localStorage.getItem(SIGN_KEY); } catch { /* нет хранилища — нет и подписи */ }
   $("signState").textContent = hasSign ? "Подпись запомнена на этом компьютере" : "Сохранённой подписи нет";
   ($("signForget") as HTMLButtonElement).disabled = !hasSign;
+  lockByPolicy();
 }
 
 function change<K extends keyof Settings>(key: K, value: Settings[K]) {
   settings = { ...settings, [key]: value };
-  saveSettings(settings);
+  saveSettings({ ...settings, ...ownSettings }); // заданное администратором в свои настройки не пишем
   renderSettings();
   if (key === "theme" || key === "accent" || key === "nightPages" || key === "eco") applyLook(settings);
   if (key === "scroll") applyScroll();

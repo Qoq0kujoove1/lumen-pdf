@@ -273,12 +273,12 @@ try {
     const docx = await exportAs("docx");
     assert.equal(docx.name, "ru-text.docx");
     assert.equal(String.fromCharCode(docx.bytes[0], docx.bytes[1]), "PK");
-    has(docx, /Heading1/); // заголовок «Договор поставки» — стилем, а не просто текстом
+    has(docx, /<w:rFonts w:ascii="Times New Roman"/); // Word с вёрсткой: шрифты как в PDF
     has(await exportAs("odt"), /application\/vnd\.oasis\.opendocument\.text/);
     has(await exportAs("rtf"), /^\{\\rtf1/);
     const html = await exportAs("html");
-    has(html, /<h1>Договор поставки № 42<\/h1>/);
-    has(html, /<p>Абзац 1\. Съешь же ещё этих мягких французских булок, да выпей чаю\. Ёлка, щука, объявление — «кавычки», № 15, 3,14 ₽\.<\/p>/);
+    has(html, /<span style="[^"]*font:bold [^"]*">Договор поставки № 42<\/span>/); // страницы как в PDF
+    has(html, /Абзац 1\. Съешь же ещё этих мягких французских булок/);
     has(await exportAs("md"), /^# Договор поставки № 42/m);
     has(await exportAs("txt"), /Спецификация товара/);
     const csv = await exportAs("csv");
@@ -907,6 +907,284 @@ try {
     await page.waitForFunction((f) => document.getElementById("docTitle").textContent === f && document.getElementById("busy").hidden, { timeout: 20000 }, "ru-text.pdf");
     await page.waitForFunction((n) => document.querySelectorAll(".pdfViewer .page").length === n, { timeout: 20000 }, before + 1);
     await shot("24c-pages-to-tab");
+  });
+
+  await step("Word с вёрсткой: картинки отдельно, шрифты, цвет, линии таблицы", async () => {
+    await open("layout.pdf");
+    await page.keyboard.down("Control"); await page.keyboard.press("e"); await page.keyboard.up("Control");
+    await page.waitForSelector("#exportDlg[open]");
+    await page.click('.fmt[data-v="docx"]');
+    await page.click('#exportPages [data-v="all"]');
+    await page.click("#exportGo");
+    const f = await saved();
+    writeFileSync(`${SHOTS}/layout.docx`, f.bytes);
+    // zip без сжатия: читаем записи по локальным заголовкам
+    const files = {};
+    const dv = new DataView(f.bytes.buffer);
+    for (let o = 0; dv.getUint32(o, true) === 0x04034b50; ) {
+      const size = dv.getUint32(o + 18, true), nlen = dv.getUint16(o + 26, true), xlen = dv.getUint16(o + 28, true);
+      const name = new TextDecoder().decode(f.bytes.subarray(o + 30, o + 30 + nlen));
+      files[name] = f.bytes.subarray(o + 30 + nlen + xlen, o + 30 + nlen + xlen + size);
+      o += 30 + nlen + xlen + size;
+    }
+    const media = Object.keys(files).filter((n) => n.startsWith("word/media/"));
+    assert.equal(media.length, 3, `рисунков ${media.length}: ${media}`); // логотип, фото, линии таблицы
+    const xml = new TextDecoder().decode(files["word/document.xml"]);
+    const text = xml.replace(/<[^>]+>/g, "");
+    for (const t of ["Договор поставки № 15/2026", "Срок поставки — 10 рабочих дней.", "Картридж", "18 900", "KZ-2026-0015"]) assert.ok(text.includes(t), `нет «${t}»`);
+    for (const re of [/w:ascii="Times New Roman"/, /w:ascii="Arial"/, /w:ascii="Courier New"/, /<w:color w:val="b4443f"\/>/i, /<w:i\/>/, /<w:b\/>/, /<wp:anchor [^>]*behindDoc="1"/])
+      assert.match(xml, re);
+    assert.equal((xml.match(/<w:pgSz /g) ?? []).length, 1, "одна страница — один раздел");
+  });
+
+  await step("шрифт: надпись Times New Roman жирным, строка — другим шрифтом и размером", async () => {
+    await open("ru-text.pdf");
+    // надпись: шрифт и жирный выбираются до щелчка — новая надпись сразу ими
+    await page.click('[data-tool="freetext"]');
+    await page.select("#ftFont", "Times New Roman");
+    if (!(await page.$eval("#ftBold", (b) => b.classList.contains("on")))) await page.click("#ftBold");
+    const box = await page.$eval(".page[data-page-number='1']", (p) => { const r = p.getBoundingClientRect(); return { x: r.x, y: r.y }; });
+    await page.mouse.click(box.x + 300, box.y + 420);
+    await page.waitForSelector(".freeTextEditor .internal", { timeout: 5000 });
+    await page.keyboard.type("Проверено");
+    assert.match(await page.$eval(".freeTextEditor .internal", (d) => getComputedStyle(d).fontFamily + " " + getComputedStyle(d).fontWeight), /Times New Roman.* 700/);
+    await page.keyboard.press("Escape");
+    await shot("34-freetext-font");
+    // строка: Courier New, 20 пт, курсив
+    await page.click('[data-tool="edittext"]');
+    const pg = await page.$eval(".page[data-page-number='1']", (e) => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; });
+    let found = false;
+    for (let dy = 0.03; dy < 0.3 && !found; dy += 0.004) {
+      await page.mouse.move(pg.x + pg.w * 0.25, pg.y + pg.h * dy);
+      if (await page.$eval(".textEditHover", (h) => h.isConnected && h.title.startsWith("Договор поставки"), null).catch(() => false)) { await page.mouse.click(pg.x + pg.w * 0.25, pg.y + pg.h * dy); found = true; }
+    }
+    assert.ok(found, "не нашёл заголовок");
+    await page.waitForSelector(".textEditBox input");
+    await page.select("#etFont", "Courier New");
+    await page.click("#etItalic");
+    await page.$eval("#etSize", (i) => { i.value = "20"; i.dispatchEvent(new Event("input")); });
+    assert.match(await page.$eval(".textEditBox input", (i) => i.style.font), /italic.*Courier New/);
+    await shot("35-textedit-font");
+    await page.$eval(".textEditBox input", (i) => i.focus());
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.getElementById("toast").textContent === "Текст изменён", { timeout: 20000 });
+    await page.click("#saveBtn");
+    const s = await saved();
+    const doc = await PDFDocument.load(s.bytes);
+    const pdfPage = doc.getPage(0);
+    // надпись: свой вид со встроенным шрифтом и запомненный выбор
+    const ft = pdfPage.node.Annots().asArray().map((r) => doc.context.lookup(r)).find((a) => String(a.get(PDFName.of("Subtype"))) === "/FreeText");
+    assert.ok(ft, "нет надписи");
+    assert.equal(ft.lookup(PDFName.of("LumenStyle")).decodeText(), "Times New Roman;b");
+    const ap = ft.lookup(PDFName.of("AP")).lookup(PDFName.of("N"));
+    const apFont = ap.dict.lookup(PDFName.of("Resources")).lookup(PDFName.of("Font")).lookup(PDFName.of("LumenF"));
+    assert.match(String(apFont.get(PDFName.of("BaseFont"))), /Bold/, "надпись не жирным шрифтом");
+    // строка: новый шрифт на странице — курсив, размер 20
+    const fonts = pdfPage.node.Resources().lookup(PDFName.of("Font"));
+    const names = fonts.keys().map((k) => String(fonts.lookup(k).get(PDFName.of("BaseFont"))));
+    assert.ok(names.some((n) => /Italic|Oblique/.test(n)), `нет курсива среди ${names}`);
+    // с настоящими шрифтами Windows (в программе их отдаёт Rust): строка Times New Roman жирным
+    const tb = Array.from(readFileSync("C:/Windows/Fonts/timesbd.ttf"));
+    const base = await page.evaluate(async (bytes, font) => {
+      const kit = await import("/tests/kit.ts");
+      const src = Uint8Array.from(bytes);
+      const doc = await kit.open(src);
+      const p = await doc.getPage(1);
+      const line = kit.pageLines(await p.getTextContent(), 1).find((l) => l.text.startsWith("Абзац 2"));
+      const load = async (f) => (f === "timesbd.ttf" ? Uint8Array.from(font) : null);
+      const out = await kit.replaceText(src, 0, line.rect, "Абзац 2 — Times New Roman", load, { family: "Times New Roman", bold: true });
+      const pdf = await kit.PDFDocument.load(out);
+      const fonts = pdf.getPage(0).node.Resources().lookup(kit.PDFName.of("Font"));
+      return fonts.keys().map((k) => String(fonts.lookup(k).get(kit.PDFName.of("BaseFont")))).join(" ");
+    }, Array.from(s.bytes), tb);
+    assert.match(base, /TimesNewRoman.*Bold/, base);
+  });
+
+  await step("таблицы: в Word — таблица с объединёнными ячейками, в Excel — ячейка в ячейку", async () => {
+    await open("tables.pdf");
+    const exportAs = async (id) => {
+      await page.keyboard.down("Control"); await page.keyboard.press("e"); await page.keyboard.up("Control");
+      await page.waitForSelector("#exportDlg[open]");
+      await page.click(`.fmt[data-v="${id}"]`);
+      await page.click('#exportPages [data-v="all"]');
+      await page.click("#exportGo");
+      return saved();
+    };
+    const unzip = (bytes) => {
+      const files = {}, dv = new DataView(bytes.buffer);
+      for (let o = 0; dv.getUint32(o, true) === 0x04034b50; ) {
+        const size = dv.getUint32(o + 18, true), nlen = dv.getUint16(o + 26, true), xlen = dv.getUint16(o + 28, true);
+        files[new TextDecoder().decode(bytes.subarray(o + 30, o + 30 + nlen))] = new TextDecoder().decode(bytes.subarray(o + 30 + nlen + xlen, o + 30 + nlen + xlen + size));
+        o += 30 + nlen + xlen + size;
+      }
+      return files;
+    };
+    const doc = unzip((await exportAs("docx")).bytes)["word/document.xml"];
+    assert.equal((doc.match(/<w:tbl>/g) ?? []).length, 2, "две таблицы");
+    assert.match(doc, /<w:gridSpan w:val="2"\/>/, "«Количество» на два столбца");
+    assert.match(doc, /<w:vMerge w:val="restart"\/>/, "«Наименование» на две строки");
+    const cells = [...doc.matchAll(/<w:tc>([\s\S]*?)<\/w:tc>/g)].map((m) => m[1].replace(/<[^>]+>/g, ""));
+    for (const t of ["Наименование товара", "Бумага офисная А4, 80 г/м², 500 листов в пачке, белизна 146%", "122 500", "Итого:", "198 100", "Петров П. П."]) assert.ok(cells.includes(t), `нет ячейки «${t}»: ${cells.join(" | ")}`);
+    const csv = new TextDecoder().decode((await exportAs("csv")).bytes);
+    assert.match(csv, /\n1;Бумага офисная А4, 80 г\/м², 500 листов в пачке, белизна 146%;пач\.;50;122 500\r\n/);
+    assert.match(csv, /\nИтого:;;;;198 100\r\n/);
+    const sheet = unzip((await exportAs("xlsx")).bytes)["xl/worksheets/sheet1.xml"];
+    for (const ref of ["C2:D2", "A2:A3", "B2:B3", "E2:E3", "A6:D6"]) assert.match(sheet, new RegExp(`<mergeCell ref="${ref}"/>`));
+  });
+
+  await step("электронная подпись: верна, а после подмены байта — нет", async () => {
+    await open("signed.pdf");
+    await page.waitForSelector("#sigBanner:not([hidden])", { timeout: 15000 });
+    assert.match(await page.$eval("#sigBannerText", (e) => e.textContent), /Документ подписан · Иванов Иван Иванович/);
+    await page.click("#sigOpen");
+    await page.waitForSelector("#sigDlg[open]");
+    const card = await page.$eval("#sigList", (e) => e.textContent);
+    assert.match(card, /Документ не изменён после подписи, подпись верна/);
+    assert.match(card, /ООО Пример/);
+    assert.match(card, /самоподписанный/);
+    await shot("36-signature");
+    await page.keyboard.press("Escape");
+    // ECDSA
+    await open("signed-ec.pdf");
+    await page.waitForSelector("#sigBanner:not([hidden])", { timeout: 15000 });
+    assert.match(await page.$eval("#sigBannerText", (e) => e.textContent), /Петрова Анна/);
+    // подменённый байт в подписанной части
+    const bytes = readFileSync(fx("signed.pdf"));
+    bytes[300] ^= 1;
+    writeFileSync(`${SHOTS}/signed-bad.pdf`, bytes);
+    const input = await page.$("#fileInput");
+    await input.evaluate((e) => (e.value = ""));
+    await input.uploadFile(`${SHOTS}/signed-bad.pdf`);
+    await page.waitForFunction(() => document.getElementById("docTitle").textContent === "signed-bad.pdf");
+    await page.waitForFunction(() => /не сходится/.test(document.getElementById("sigBannerText").textContent) && !document.getElementById("sigBanner").hidden, { timeout: 15000 });
+  });
+
+  await step("бланк из Excel: три строки — три заполненных бланка, кириллица в полях", async () => {
+    await open("form.pdf");
+    await page.click("#exportBtn");
+    await page.click('[data-export="fill"]');
+    await page.waitForSelector("#fillDlg[open]");
+    await (await page.$("#fillInput")).uploadFile(fx("fill.xlsx"));
+    await page.waitForFunction(() => document.getElementById("fillFile").textContent.startsWith("Строк: 3"));
+    const map = await page.$eval("#fillMap", (e) => e.textContent);
+    assert.match(map, /name← «Name»/);
+    assert.match(map, /agree← «Agree»/);
+    await shot("37-fill");
+    await page.click('#fillOut [data-v="one"]');
+    await page.click("#fillGo");
+    await page.waitForFunction(() => document.getElementById("docTitle").textContent === "form — заполнено.pdf", { timeout: 30000 });
+    await page.waitForFunction(() => document.querySelectorAll(".pdfViewer .page").length === 3, { timeout: 15000 });
+    // текст всех трёх страниц — из сохранённого файла (слой текста pdf.js есть только у видимых страниц)
+    await page.click("#saveBtn");
+    const one = await saved();
+    const text = await page.evaluate(async (b) => {
+      const kit = await import("/tests/kit.ts");
+      const d = await kit.open(Uint8Array.from(b));
+      let t = "";
+      for (let n = 1; n <= d.numPages; n++) t += (await (await d.getPage(n)).getTextContent()).items.map((i) => i.str).join(" ") + " ";
+      return t;
+    }, Array.from(one.bytes));
+    for (const t of ["Иванов Иван", "Петрова Әсел", "Сидоров П."]) assert.ok(text.includes(t), `нет «${t}» в заполненных бланках: ${text.slice(0, 200)}`);
+    // CSV, отдельными файлами (в браузере — zip), поля не закреплены
+    await open("form.pdf");
+    await page.click("#exportBtn");
+    await page.click('[data-export="fill"]');
+    await page.waitForSelector("#fillDlg[open]");
+    await (await page.$("#fillInput")).uploadFile(fx("fill.csv"));
+    await page.waitForFunction(() => document.getElementById("fillFile").textContent.startsWith("Строк: 2"));
+    await page.click('#fillOut [data-v="files"]');
+    await page.click("#fillGo");
+    const z = await saved();
+    assert.equal(z.name, "form — заполнено.zip");
+    const names = [];
+    const dv = new DataView(z.bytes.buffer);
+    for (let o = 0; dv.getUint32(o, true) === 0x04034b50; ) {
+      const size = dv.getUint32(o + 18, true), nlen = dv.getUint16(o + 26, true);
+      names.push(new TextDecoder().decode(z.bytes.subarray(o + 30, o + 30 + nlen)));
+      const data = z.bytes.subarray(o + 30 + nlen, o + 30 + nlen + size);
+      const pdf = await PDFDocument.load(data);
+      const f = pdf.getForm();
+      if (names.length === 1) { assert.equal(f.getTextField("name").getText(), "Ким, Анна"); assert.ok(f.getCheckBox("agree").isChecked()); }
+      else { assert.equal(f.getTextField("name").getText(), "Орлов"); assert.ok(!f.getCheckBox("agree").isChecked()); }
+      o += 30 + nlen + size;
+    }
+    assert.deepEqual(names, ["form — Ким, Анна.pdf", "form — Орлов.pdf"]);
+  });
+
+  await step("поиск по PDF в папке: находит фразу, открывает файл на странице", async () => {
+    await open("form.pdf");
+    await page.click("#exportBtn");
+    await page.click('[data-export="folder"]');
+    await page.waitForSelector("#searchDlg[open]");
+    // настоящая папка с вложенной: поле выбора папки отдельные файлы не принимает
+    const dir = `${SHOTS}/folder`;
+    mkdirSync(`${dir}/Договоры/2026`, { recursive: true });
+    for (const [f, to] of [["ru-text.pdf", "Договоры/2026"], ["book.pdf", "Договоры"], ["tables.pdf", "."], ["signed.pdf", "."]]) writeFileSync(`${dir}/${to}/${f}`, readFileSync(fx(f)));
+    await (await page.$("#searchInput")).uploadFile(dir);
+    await page.waitForFunction(() => document.getElementById("searchWhere").textContent === "4 PDF");
+    await page.type("#searchQuery", "спецификация товара");
+    await page.click("#searchGo");
+    await page.waitForFunction(() => document.getElementById("searchState").textContent.startsWith("Найдено в 1 файле из 4"), { timeout: 30000 });
+    const res = await page.$eval("#searchResults", (e) => e.textContent);
+    assert.match(res, /ru-text\.pdf/);
+    assert.match(res, /Договоры\/2026/);
+    assert.match(res, /стр\. 3/);
+    await shot("38-folder-search");
+    await page.$eval("#searchResults li", (li) => li.click());
+    await page.waitForFunction(() => document.getElementById("docTitle").textContent === "ru-text.pdf" && document.getElementById("busy").hidden, { timeout: 20000 });
+    await page.waitForFunction(() => document.getElementById("pageNum").value === "3", { timeout: 10000 });
+  });
+
+  await step("16 документов: стрелки и список всех вкладок", async () => {
+    await page.reload({ waitUntil: "networkidle0" });
+    const dir = `${SHOTS}/many`;
+    mkdirSync(dir, { recursive: true });
+    const input = await page.$("#fileInput");
+    for (let i = 1; i <= 16; i++) {
+      const f = `${dir}/Договор поставки ${String(i).padStart(2, "0")}.pdf`;
+      writeFileSync(f, readFileSync(fx("form.pdf")));
+      await input.evaluate((e) => (e.value = ""));
+      await input.uploadFile(f);
+      await page.waitForFunction((n) => document.querySelectorAll("#tabList .tab").length === n && document.getElementById("busy").hidden, { timeout: 20000 }, i);
+    }
+    const title = (t) => page.waitForFunction((x) => document.getElementById("docTitle").textContent === x && document.getElementById("busy").hidden, { timeout: 10000 }, `Договор поставки ${t}.pdf`);
+    await title("16");
+    const visible = () => page.evaluate(() => { const l = document.getElementById("tabList").getBoundingClientRect(), t = document.querySelector("#tabList .tab.on").getBoundingClientRect(); return t.left >= l.left - 1 && t.right <= l.right + 1; });
+    assert.ok(await visible(), "открытая последней вкладка не видна в полосе");
+    assert.equal(await page.$eval("#tabAll", (e) => e.textContent), "Все: 16");
+    await page.click("#tabPrev");
+    await title("15");
+    await page.click("#tabNext");
+    await title("16");
+    await page.click("#tabNext"); // после последнего — первый
+    await title("01");
+    assert.ok(await visible(), "первая вкладка не прокрутилась в полосу");
+    await page.click("#tabAll");
+    assert.equal(await page.$$eval("#tabAllMenu button", (b) => b.length), 16);
+    await shot("39-tabs-all");
+    await page.click("#tabAllMenu button:nth-child(12)");
+    await title("12");
+    assert.ok(await visible(), "выбранная из списка вкладка не видна");
+    assert.ok(await page.$eval("#tabAllMenu", (m) => m.hidden));
+    // помещаются — лишнего нет
+    await page.reload({ waitUntil: "networkidle0" });
+    await open("ru-text.pdf");
+    assert.ok(await page.$eval("#tabNext", (e) => e.hidden) && await page.$eval("#tabAllWrap", (e) => e.hidden));
+  });
+
+  await step("подсказки у пометок по-русски", async () => {
+    await open("ru-text.pdf");
+    await page.click('[data-tool="freetext"]');
+    const b = await page.$eval(".page[data-page-number='1']", (p) => { const r = p.getBoundingClientRect(); return { x: r.x, y: r.y }; });
+    await page.mouse.click(b.x + 300, b.y + 500);
+    await page.waitForSelector(".freeTextEditor .internal");
+    await page.waitForFunction(() => document.querySelector(".freeTextEditor .internal").getAttribute("aria-label") === "Надпись", { timeout: 5000 });
+    assert.equal(await page.$eval(".freeTextEditor .internal", (e) => e.getAttribute("default-content")), "Начните печатать…");
+    await page.keyboard.type("Текст");
+    await page.keyboard.press("Escape");
+    await page.mouse.click(b.x + 305, b.y + 505);
+    await page.waitForFunction(() => [...document.querySelectorAll(".editToolbar button")].some((x) => x.title === "Удалить надпись"), { timeout: 5000 });
+    await page.click('[data-tool="none"]');
   });
 
   assert.deepEqual(errors.filter((e) => !/favicon/.test(e)), [], "ошибки в консоли");

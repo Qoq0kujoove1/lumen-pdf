@@ -5,8 +5,8 @@ export { compress } from "../src/compress";
 export { diffWords, docWords, myers } from "../src/compare";
 
 GlobalWorkerOptions.workerSrc = workerUrl;
-export const open = (data: Uint8Array, password?: string) =>
-  getDocument({ data: data.slice(), password, cMapUrl: "/pdfjs/cmaps/", standardFontDataUrl: "/pdfjs/standard_fonts/" }).promise;
+export const open = (data: Uint8Array, password?: string, extra: object = {}) =>
+  getDocument({ data: data.slice(), password, cMapUrl: "/pdfjs/cmaps/", standardFontDataUrl: "/pdfjs/standard_fonts/", ...extra }).promise;
 export { applyRedactions, findBoxes } from "../src/redact";
 export { PDFDocument, PDFName, PDFRawStream } from "pdf-lib";
 export { remove as removePages } from "../src/pages";
