@@ -120,12 +120,31 @@ await step("замазанный файл не остаётся в «Резер�
   const versions = () => invoke(page, "file_versions", { id: 0 }).then((v) => v.length);
   await page.waitForFunction(() => document.getElementById("docInfo").textContent.includes("сохранено"), { timeout: 20000 });
   assert.ok((await versions()) >= 1, "нет прежней версии до замазывания");
-  // замазать слово
+  // отменённое замазывание прежние версии не трогает
   await page.click('[data-tool="redact"]');
   await page.type("#redactQuery", "французских");
   await page.click("#redactFind");
   await page.waitForFunction(() => /на \d+ стр/.test(document.getElementById("redactCount").textContent));
   await page.click("#redactApply");
+  await page.waitForSelector("#busyCancel:not([hidden])", { timeout: 20000 });
+  await page.click("#busyCancel");
+  await page.waitForFunction(() => document.getElementById("busy").hidden, { timeout: 60000 });
+  assert.match(await page.$eval("#redactCount", (e) => e.textContent), /на \d+ стр/, "после отмены пропали отметки");
+  await page.click(".thumb[data-i='0']");
+  await page.click("#pgRotR");
+  await page.waitForFunction(() => document.getElementById("docInfo").textContent.includes("несохранённые"), { timeout: 20000 });
+  await page.waitForFunction(() => document.getElementById("docInfo").textContent.includes("сохранено в"), { timeout: 20000 });
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.ok((await versions()) >= 1, "отменённое замазывание удалило прежние версии");
+  await page.$eval("#redactQuery", (e) => (e.value = ""));
+  // замазать слово
+  await page.evaluate(() => document.querySelector('[data-tool="redact"]').classList.contains("on") || document.querySelector('[data-tool="redact"]').click());
+  await page.type("#redactQuery", "французских");
+  await page.click("#redactFind");
+  await page.waitForFunction(() => /на \d+ стр/.test(document.getElementById("redactCount").textContent));
+  await page.click("#redactApply");
+  // программа сперва узнаёт о закладках и вложениях: ждём начала работы, иначе увидим «сохранено» от прошлой правки
+  await page.waitForFunction(() => !document.getElementById("busy").hidden, { timeout: 20000 });
   await page.waitForFunction(() => document.getElementById("busy").hidden && document.getElementById("docInfo").textContent.includes("сохранено"), { timeout: 240000, polling: 500 });
   await page.waitForFunction(() => new Promise((ok) => window.__TAURI_INTERNALS__.invoke("file_versions", { id: 0 }).then((v) => ok(v.length === 0))), { timeout: 20000, polling: 500 });
   assert.ok(!/французских/.test(readFileSync(pdf, "latin1")), "в файле на диске осталось слово");

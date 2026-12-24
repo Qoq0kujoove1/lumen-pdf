@@ -63,16 +63,20 @@ $("redactApply").addEventListener("click", async () => {
     "После сохранения вернуть замазанное будет нельзя.",
   ].join("\n\n");
   if (!confirm(msg)) return;
+  let done = false;
   await withProgress(`Замазано и удалено из файла: ${boxes.length}`, async (bytes, report, signal) => {
     const r = await applyRedactions(doc!, bytes, boxes, (d, t) => report(`Замазываю: страница ${Math.min(d + 1, t)} из ${t}`, d / t / 2));
     // текст вне прямоугольников распознаём заново
     const tmp = await openPdfJs(r.bytes).promise;
     try {
-      return await (await import("../ocr")).ocr(tmp, r.bytes, r.pages, (n, done, total, part) => report(`Распознаю текст вне замазанного: страница ${n}`, 0.5 + (done + part) / total / 2), signal);
+      const out = await (await import("../ocr")).ocr(tmp, r.bytes, r.pages, (n, ready, total, part) => report(`Распознаю текст вне замазанного: страница ${n}`, 0.5 + (ready + part) / total / 2), signal);
+      done = true;
+      return out;
     } finally {
       await tmp.loadingTask.destroy();
     }
   });
+  if (!done) return; // отменили или не вышло: документ прежний, отметки и прежние версии файла остаются
   if (desktop && fileId !== undefined) purgeAfterSave.add(fileId);
   setTool("none");
 });
