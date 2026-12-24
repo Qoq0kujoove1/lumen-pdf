@@ -1,7 +1,7 @@
 // Сквозная проверка в настоящем Chrome: открыть, копировать текст, страницы, пометки, подпись, формы, экспорт.
 // Запуск: npm run dev (в другом окне), затем node tests/e2e.mjs [адрес]. Скриншоты — в SHOTS (по умолчанию tests/shots).
 import puppeteer from "puppeteer-core";
-import { PDFDocument, PDFName } from "pdf-lib";
+import { PDFDocument, PDFHexString, PDFName, PDFRawStream, decodePDFRawStream } from "pdf-lib";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -350,6 +350,46 @@ try {
     const pageObjects = pdf.context.enumerateIndirectObjects().filter(([, o]) => o.get?.(PDFName.of("Type")) === PDFName.of("Page")).length;
     assert.equal(pageObjects, pdf.getPageCount(), "в файле остались старые страницы");
     assert.ok(!pdf.catalog.has(PDFName.of("StructTreeRoot")), "осталась структура документа с текстом");
+  });
+
+  await step("замазывание: закладки, вложения и имена меток не выдают замазанное, ссылки работают", async () => {
+    const d = await PDFDocument.load(readFileSync(fx("ru-text.pdf"))), c = d.context, N = PDFName.of, T = (s) => PDFHexString.fromText(s);
+    const p1 = d.getPage(0), last = d.getPage(d.getPageCount() - 1), secret = "Иванов Секретный";
+    const item = c.nextRef(), root = c.register(c.obj({ Type: "Outlines", First: item, Last: item, Count: 1 }));
+    c.assign(item, c.obj({ Title: T(secret), Parent: root, Dest: [p1.ref, "Fit"] }));
+    d.catalog.set(N("Outlines"), root);
+    await d.attach(new TextEncoder().encode(secret), "secret.txt", { description: secret });
+    await d.flush(); // вложение появляется в каталоге только при записи
+    d.catalog.lookup(N("Names")).set(N("Dests"), c.obj({ Names: [T(secret), [p1.ref, "Fit"]] }));
+    const file = c.register(c.obj({ Type: "Filespec", F: "x.txt", UF: T(secret), EF: { F: c.register(c.stream(secret)) } }));
+    const link = (extra) => c.register(c.obj({ Type: "Annot", Subtype: "Link", Rect: [50, 50, 90, 70], Border: [0, 0, 0], ...extra }));
+    const add = [c.register(c.obj({ Type: "Annot", Subtype: "FileAttachment", Rect: [10, 10, 30, 30], FS: file, Contents: T(secret) })), link({ Dest: T(secret) }), link({ A: { S: "GoTo", D: T(secret) } })];
+    last.node.set(N("Annots"), c.obj(add));
+    const path = join(SHOTS, "hidden.pdf");
+    writeFileSync(path, await d.save());
+    await (await page.$("#fileInput")).uploadFile(path);
+    await page.waitForFunction(() => document.getElementById("docTitle").textContent === "hidden.pdf" && document.getElementById("busy").hidden);
+    await page.waitForSelector(".page .textLayer span");
+    await page.click('[data-tool="redact"]');
+    await page.$eval("#redactQuery", (e) => (e.value = "")); // от прошлого шага
+    await page.type("#redactQuery", "французских");
+    await page.click("#redactFind");
+    await page.waitForFunction(() => /на \d+ стр/.test(document.getElementById("redactCount").textContent));
+    await page.evaluate(() => { window.__asked = ""; window.confirm = (m) => { window.__asked = m; return true; }; });
+    await page.click("#redactApply");
+    await page.waitForSelector("#busyCancel:not([hidden])", { timeout: 10000 });
+    await page.waitForFunction(() => document.getElementById("busy").hidden, { timeout: 240000 });
+    assert.match(await page.evaluate(() => window.__asked), /закладки и вложенные файлы/, "о закладках и вложениях не предупредили");
+    await page.click("#saveBtn");
+    const out = await PDFDocument.load((await saved()).bytes);
+    for (const k of ["Outlines", "Names", "Dests"]) assert.ok(!out.catalog.has(N(k)), `осталось: ${k}`);
+    const dump = out.context.enumerateIndirectObjects().map(([, o]) => (o instanceof PDFRawStream ? o.dict.toString() + Buffer.from(/DCTDecode/.test(o.dict.toString()) ? o.contents : decodePDFRawStream(o).decode()).toString("utf8") : o.toString())).join("\n");
+    const hex = T(secret).toString().slice(5, -1);
+    assert.ok(!dump.includes(secret) && !dump.toUpperCase().includes(hex.toUpperCase()), "замазанное слово осталось вне страниц");
+    const links = out.getPage(out.getPageCount() - 1).node.Annots().asArray().map((r) => out.context.lookup(r));
+    assert.equal(links.length, 2, "вложение-пометка осталась или ссылка пропала");
+    const target = (a) => a.lookup(N("Dest")) ?? a.lookup(N("A")).lookup(N("D"));
+    for (const a of links) assert.equal(target(a).get(0).toString(), out.getPage(0).ref.toString(), "ссылка ведёт не туда");
   });
 
   await step("замазывание цветом фона: на месте слова — фон, текста в файле нет", async () => {

@@ -84,6 +84,8 @@ curl -fsSL https://raw.githubusercontent.com/Qoq0kujoove1/lumen-pdf/main/scripts
 
 ## Как устроено
 
+Схемы, модули и главные решения — в [docs/architecture.md](docs/architecture.md), требования к поведению — в [openspec/specs](openspec/specs).
+
 Одно веб-приложение (Vite + TypeScript, без фреймворка) в оболочке [Tauri 2](https://tauri.app): WebView2 в Windows, WKWebView в macOS.
 
 | Задача | Библиотека |

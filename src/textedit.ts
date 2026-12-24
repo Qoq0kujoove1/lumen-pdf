@@ -129,7 +129,7 @@ export const pt = (m: M, x: number, y: number): [number, number] => [x * m[0] + 
 type FontInfo = { bytes: 1 | 2; width: (code: number) => number; base: string; serif: boolean; bold: boolean; italic: boolean };
 
 class EditError extends Error {
-  name = "EditError"; // по имени её узнаёт main.ts, не загружая этот модуль
+  name = "EditError"; // по имени её узнаёт app/text.ts, не загружая этот модуль
 }
 
 function fontInfo(pdf: PDFDocument, res: PDFDict | undefined, name: string): FontInfo {

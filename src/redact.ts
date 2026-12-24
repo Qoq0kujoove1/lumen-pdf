@@ -1,11 +1,11 @@
 // Замазывание (редактирование перед выдачей наружу). Чёрный прямоугольник поверх текста — не защита:
 // текст под ним остаётся в файле и копируется. Поэтому страницы с замазыванием целиком заменяются
 // картинкой с уже впечатанными прямоугольниками, текст на них при желании распознаётся заново (OCR),
-// поля форм с этих страниц и метаданные файла удаляются. Закрывать можно чёрным или цветом фона вокруг
+// поля форм с этих страниц, метаданные файла, закладки и вложенные файлы удаляются. Закрывать можно чёрным или цветом фона вокруг
 // (умная заливка, src/inpaint.ts) — защита одинаковая, текст под заливкой удаляется так же.
 import { AnnotationMode, type PDFDocumentProxy } from "pdfjs-dist";
 import type { PDFViewer } from "pdfjs-dist/web/pdf_viewer.mjs";
-import { PDFDocument, PDFName } from "pdf-lib";
+import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFString, type PDFObject } from "pdf-lib";
 import { measure } from "./textgeom";
 import { cleanSave, wipePage } from "./clean";
 import { inpaintCanvas } from "./inpaint";
@@ -187,7 +187,58 @@ export class RedactLayer {
  * Применяет замазывание: страницы с прямоугольниками становятся картинками. doc и bytes — один документ
  * (doc нужен, чтобы нарисовать страницы вместе с несохранёнными пометками).
  */
-export async function applyRedactions(doc: PDFDocumentProxy, bytes: Uint8Array, boxes: Box[], onProgress: (done: number, total: number) => void) {
+/**
+ * Данные вне страниц: закладки, вложенные файлы, скрипты, XFA и имена меток, на которые ведут ссылки. Прямоугольник
+ * их не закрывает, а замазанное слово там часто повторяется (закладка «Договор с Ивановым»). Ссылки внутри
+ * документа остаются рабочими: имя метки заменяем самим местом.
+ */
+export function dropHidden(pdf: PDFDocument) {
+  const N = PDFName.of, cat = pdf.catalog, ctx = pdf.context;
+  const names = cat.lookup(N("Names")), old = cat.lookup(N("Dests"));
+  const dests = new Map<string, PDFObject>(), seen = new Set<PDFObject>();
+  const text = (o: PDFObject | undefined) => (o instanceof PDFString || o instanceof PDFHexString || o instanceof PDFName ? o.decodeText() : null);
+  const place = (o: PDFObject | undefined) => (o instanceof PDFDict ? o.lookup(N("D")) : o);
+  const walk = (node: PDFObject | undefined) => {
+    if (!(node instanceof PDFDict) || seen.has(node)) return;
+    seen.add(node);
+    const list = node.lookup(N("Names")), kids = node.lookup(N("Kids"));
+    if (list instanceof PDFArray) for (let i = 0; i + 1 < list.size(); i += 2) {
+      const key = text(list.lookup(i)), to = place(list.lookup(i + 1));
+      if (key !== null && to instanceof PDFArray) dests.set(key, to);
+    }
+    if (kids instanceof PDFArray) for (let i = 0; i < kids.size(); i++) walk(kids.lookup(i));
+  };
+  if (names instanceof PDFDict) walk(names.lookup(N("Dests")));
+  if (old instanceof PDFDict) for (const [k] of old.entries()) { const to = place(old.lookup(k)); if (to instanceof PDFArray) dests.set(k.decodeText(), to); }
+  const direct = (d: PDFDict, key: string) => {
+    const name = text(d.lookup(N(key)));
+    if (name === null) return;
+    const to = dests.get(name);
+    if (to) d.set(N(key), to); else d.delete(N(key));
+  };
+  for (const page of pdf.getPages()) {
+    page.node.delete(N("AF"));
+    const annots = page.node.Annots();
+    if (!annots) continue;
+    page.node.set(N("Annots"), ctx.obj(annots.asArray().filter((r) => {
+      const a = ctx.lookup(r);
+      if (!(a instanceof PDFDict)) return true;
+      if (a.lookup(N("Subtype")) === N("FileAttachment")) return false;
+      a.delete(N("AF"));
+      direct(a, "Dest");
+      const act = a.lookup(N("A"));
+      if (act instanceof PDFDict && act.lookup(N("S")) === N("GoTo")) direct(act, "D");
+      return true;
+    })));
+  }
+  for (const k of ["Outlines", "Names", "Dests", "AF", "Threads", "PieceInfo", "OpenAction", "AA", "Collection"]) cat.delete(N(k));
+  if (cat.lookup(N("PageMode")) !== N("FullScreen")) cat.delete(N("PageMode")); // «показать закладки» — показывать уже нечего
+  const form = cat.lookup(N("AcroForm"));
+  if (form instanceof PDFDict) form.delete(N("XFA"));
+}
+
+/** scrub — убрать и данные вне страниц; без него (перевод в PDF/A) закладки остаются. */
+export async function applyRedactions(doc: PDFDocumentProxy, bytes: Uint8Array, boxes: Box[], onProgress: (done: number, total: number) => void, scrub = true) {
   const pdf = await PDFDocument.load(bytes, { updateMetadata: false });
   const pages = [...new Set(boxes.map((b) => b.page))].sort((a, b) => a - b);
   for (const [i, n] of pages.entries()) {
@@ -238,6 +289,7 @@ export async function applyRedactions(doc: PDFDocumentProxy, bytes: Uint8Array, 
   // документе её не оставляем.
   pdf.catalog.delete(PDFName.of("StructTreeRoot"));
   pdf.catalog.delete(PDFName.of("MarkInfo"));
+  if (scrub) dropHidden(pdf);
   onProgress(pages.length, pages.length);
   // без этого исходные страницы с незамазанным текстом остаются в файле «сиротами»
   return { bytes: await cleanSave(pdf), pages };
